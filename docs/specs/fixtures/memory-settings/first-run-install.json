@@ -1,0 +1,37 @@
+{
+  "finished": false,
+  "database": {
+    "state": "ready",
+    "applied": 61,
+    "total": 61
+  },
+  "address": {
+    "state": "waiting",
+    "mode": "certificate",
+    "site_origin": "https://memory.example.com:8443",
+    "agent_origin": "https://memory.example.com:8444",
+    "site_port": 8443,
+    "agent_port": 8444,
+    "certificate": {
+      "expires_at": 1799712000,
+      "days_left": 90,
+      "expires_soon": false
+    },
+    "problem": null,
+    "here": false,
+    "default_site_port": 8443,
+    "default_agent_port": 8444
+  },
+  "agent": {
+    "state": "waiting",
+    "agents": [],
+    "failed": [],
+    "code_expires_at": 1791808200,
+    "remote": true
+  },
+  "install": {
+    "command": "curl -fsS http://127.0.0.1:8190/api/memory/v1/host/install.py | python3 - --url http://127.0.0.1:8190 --code QRSTU-VWXYZ-23456-ABCDE-FGHJK",
+    "expires_at": 1791808200,
+    "remote": false
+  }
+}

@@ -1,0 +1,71 @@
+{
+  "format": "memory.formation.cases/v1",
+  "source_cutoff": "2026-11-04T00:40:50Z",
+  "label_origin": "synthetic_specification_agent_not_owner",
+  "baseline": "6e2dc954",
+  "cases": [
+    {
+      "id": "studio-worktree",
+      "split": "development",
+      "subject": "Studio worktree rule",
+      "category": "decision",
+      "state": "accepted",
+      "claim": "Use a separate task checkout; canonical main is reserved.",
+      "reasons": [
+        "Keep task edits isolated."
+      ],
+      "conditions": [
+        "Studio task development"
+      ],
+      "exceptions": [],
+      "variants": [
+        "Studio work belongs in a separate task worktree; canonical main stays clean.",
+        "Reserve the primary checkout for main and develop each Studio task elsewhere.",
+        "Create an isolated checkout before modifying Studio source for a card.",
+        "The canonical Studio repository must remain on main during task development.",
+        "Task implementation uses its own Studio worktree to isolate changes.",
+        "Keep source edits out of the primary Studio checkout by using task branches in separate directories.",
+        "A new Studio card starts in its assigned worktree rather than the main checkout."
+      ]
+    },
+    {
+      "id": "studio-assets",
+      "split": "development",
+      "subject": "Studio asset hash identity",
+      "category": "fact",
+      "state": "supported",
+      "claim": "Preserve content hash identity when referring to generated assets.",
+      "reasons": [],
+      "conditions": [
+        "Studio generated assets"
+      ],
+      "exceptions": [],
+      "variants": [
+        "Generated Studio assets are addressed by their content hash, not a display filename.",
+        "A friendly label does not establish the identity of a generated Studio asset.",
+        "Match generated asset bytes to the recorded hash before reusing the output.",
+        "Studio asset references must preserve the original content fingerprint.",
+        "Renaming a generated file leaves its content identity unchanged.",
+        "The content digest distinguishes generated assets with the same visible name.",
+        "Use the stored fingerprint to connect a Studio asset to its generating output.",
+        "Two output labels may refer to one generated artifact when the bytes match."
+      ]
+    }
+  ],
+  "controls": [
+    "proposed-not-accepted",
+    "missing-quote",
+    "unsupported-cause",
+    "distinct-owner",
+    "exception",
+    "changed-scope",
+    "contradiction-identical-tokens",
+    "resolution-history",
+    "stale-target",
+    "source-erasure",
+    "boilerplate-empty"
+  ],
+  "independent_cases": "../ex-98-independent-heldout.json",
+  "model_calls": 0,
+  "heldout_policy": "Existing independently authored MEM98 cases and labels unchanged; no newly authored case is called independent."
+}

@@ -1,0 +1,23 @@
+{
+  "contract": "tricktic.memory.settings.v1",
+  "account": {
+    "provider": "codex-subscription",
+    "title": "Codex subscription",
+    "connection": "device_login",
+    "connected": true,
+    "sign_in_again": false,
+    "verified": true,
+    "revision": 1,
+    "verified_at": "2026-10-11T10:16:40Z",
+    "replaced_at": "2026-10-11T10:16:40Z",
+    "used_by": []
+  },
+  "login": {
+    "state": "approved",
+    "id": "5b0b6a52-4d0e-4e5f-9a39-0a5d3f6b8c11",
+    "verification_url": null,
+    "user_code": null,
+    "expires_at": null,
+    "message": "Codex is connected."
+  }
+}

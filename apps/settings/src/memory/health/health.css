@@ -1,0 +1,39 @@
+.memory-health article {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 12px;
+  margin: 12px 0;
+}
+.memory-health-metadata {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+}
+.memory-health-metadata > div {
+  min-width: 120px;
+  max-width: 100%;
+}
+.memory-health-metadata dt {
+  font-size: 12px;
+  text-transform: capitalize;
+}
+.memory-health-metadata dd {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+.memory-health-raw {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 320px;
+  overflow: auto;
+}
+.memory-health a {
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 8px;
+}
+.memory-health-reasons {
+  padding-left: 24px;
+}

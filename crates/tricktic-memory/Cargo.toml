@@ -1,0 +1,49 @@
+[package]
+name = "tricktic-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+argon2 = "0.5"
+async-trait.workspace = true
+axum.workspace = true
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+libc.workspace = true
+hex = "0.4"
+flate2.workspace = true
+tar = "0.4"
+ring = "0.17"
+hmac = "0.12"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+memory-protocol = { path = "../memory-protocol" }
+percent-encoding = "2.3"
+rand = "0.8"
+regex = "1.12"
+regex-automata = { version = "0.4", default-features = false, features = ["std", "meta", "unicode"] }
+reqwest = { workspace = true, features = ["stream"] }
+roxmltree = "0.21.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+sha1 = "0.10"
+sha2 = "0.10"
+sqlx = { workspace = true, features = ["derive", "macros"] }
+time.workspace = true
+tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tower.workspace = true
+
+[[example]]
+name = "memory-save-replay"
+path = "../../scripts/ops/memory_replay_worker.rs"

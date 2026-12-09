@@ -1,0 +1,169 @@
+{
+  "contract": "tricktic.memory.settings.v1",
+  "roles": [
+    {
+      "role": "search",
+      "title": "Search model",
+      "summary": "Finds memories by meaning.",
+      "jobs": [
+        "memory.embedding"
+      ],
+      "revision": 1,
+      "model": null,
+      "mixed": false,
+      "account": null,
+      "flat_rate": false,
+      "state": "off",
+      "reason": null,
+      "last_success": null,
+      "calls_today": 0,
+      "failed_today": 0,
+      "metered_microusd_today": 0,
+      "draft": null,
+      "projects": {
+        "total": 1,
+        "following": 1
+      }
+    },
+    {
+      "role": "ranking",
+      "title": "Ranking model",
+      "summary": "Orders what was found.",
+      "jobs": [
+        "memory.rerank"
+      ],
+      "revision": 1,
+      "model": null,
+      "mixed": false,
+      "account": null,
+      "flat_rate": false,
+      "state": "off",
+      "reason": null,
+      "last_success": null,
+      "calls_today": 0,
+      "failed_today": 0,
+      "metered_microusd_today": 0,
+      "draft": null,
+      "projects": {
+        "total": 1,
+        "following": 1
+      }
+    },
+    {
+      "role": "writer",
+      "title": "Writer",
+      "summary": "Turns session notes into memories.",
+      "jobs": [
+        "Useful fact extraction",
+        "Cross-memory reflection",
+        "Entity extraction"
+      ],
+      "revision": 1,
+      "model": null,
+      "mixed": false,
+      "account": null,
+      "flat_rate": false,
+      "state": "off",
+      "reason": null,
+      "last_success": null,
+      "calls_today": 0,
+      "failed_today": 0,
+      "metered_microusd_today": 0,
+      "draft": null,
+      "projects": {
+        "total": 1,
+        "following": 1
+      }
+    },
+    {
+      "role": "judge",
+      "title": "Judge",
+      "summary": "Decides what is kept and grades whether memory helped.",
+      "jobs": [
+        "Recalled memory usefulness",
+        "Candidate quality review",
+        "Reflection quality review",
+        "Correction evidence review",
+        "Independent promotion audit"
+      ],
+      "revision": 3,
+      "model": null,
+      "mixed": false,
+      "account": null,
+      "flat_rate": false,
+      "state": "off",
+      "reason": null,
+      "last_success": null,
+      "calls_today": 0,
+      "failed_today": 0,
+      "metered_microusd_today": 0,
+      "draft": null,
+      "projects": {
+        "total": 1,
+        "following": 1
+      }
+    }
+  ],
+  "accounts": [
+    {
+      "provider": "claude-subscription",
+      "title": "Claude subscription",
+      "connection": "setup_token",
+      "connected": false,
+      "sign_in_again": false,
+      "verified": false,
+      "revision": 0,
+      "verified_at": null,
+      "replaced_at": null,
+      "used_by": []
+    },
+    {
+      "provider": "openrouter",
+      "title": "OpenRouter",
+      "connection": "api_key",
+      "connected": false,
+      "sign_in_again": false,
+      "verified": false,
+      "revision": 0,
+      "verified_at": null,
+      "replaced_at": null,
+      "used_by": []
+    }
+  ],
+  "worker": {
+    "revision": 0,
+    "models": "off",
+    "cloud": "off",
+    "projects": {
+      "total": 1,
+      "models_on": 0,
+      "cloud_on": 0
+    }
+  },
+  "index": {
+    "state": "idle",
+    "revision": 0,
+    "model": null,
+    "started_at": null,
+    "finished_at": null,
+    "projects": {
+      "total": 0,
+      "ready": 0,
+      "indexing": 0,
+      "waiting": 0,
+      "blocked": 0,
+      "failed": 0
+    },
+    "memories": {
+      "total": 0,
+      "indexed": 0
+    },
+    "problems": [],
+    "message": "No account-wide re-index has run. Changing the Search model starts one."
+  },
+  "setup": {
+    "account_connected": false,
+    "models_chosen": false,
+    "working": false
+  }
+}

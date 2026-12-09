@@ -1,0 +1,88 @@
+{
+  "contract": "tricktic.memory.settings.v1",
+  "days": 2,
+  "time_zone": "UTC",
+  "rows": [
+    {
+      "day": "2026-10-11",
+      "role": "judge",
+      "calls": 41,
+      "failed": 9,
+      "metered_microusd": 0,
+      "flat_rate_calls": 41,
+      "unknown_cost_calls": 0
+    },
+    {
+      "day": "2026-10-11",
+      "role": "ranking",
+      "calls": 298,
+      "failed": 0,
+      "metered_microusd": 5210,
+      "flat_rate_calls": 0,
+      "unknown_cost_calls": 0
+    },
+    {
+      "day": "2026-10-11",
+      "role": "search",
+      "calls": 312,
+      "failed": 0,
+      "metered_microusd": 1840,
+      "flat_rate_calls": 0,
+      "unknown_cost_calls": 2
+    },
+    {
+      "day": "2026-10-11",
+      "role": "writer",
+      "calls": 57,
+      "failed": 1,
+      "metered_microusd": 0,
+      "flat_rate_calls": 57,
+      "unknown_cost_calls": 0
+    },
+    {
+      "day": "2026-10-10",
+      "role": "judge",
+      "calls": 133,
+      "failed": 2,
+      "metered_microusd": 0,
+      "flat_rate_calls": 133,
+      "unknown_cost_calls": 0
+    },
+    {
+      "day": "2026-10-10",
+      "role": "other",
+      "calls": 4,
+      "failed": 0,
+      "metered_microusd": 12,
+      "flat_rate_calls": 0,
+      "unknown_cost_calls": 0
+    },
+    {
+      "day": "2026-10-10",
+      "role": "ranking",
+      "calls": 871,
+      "failed": 3,
+      "metered_microusd": 15120,
+      "flat_rate_calls": 0,
+      "unknown_cost_calls": 0
+    },
+    {
+      "day": "2026-10-10",
+      "role": "search",
+      "calls": 902,
+      "failed": 0,
+      "metered_microusd": 5377,
+      "flat_rate_calls": 0,
+      "unknown_cost_calls": 0
+    },
+    {
+      "day": "2026-10-10",
+      "role": "writer",
+      "calls": 164,
+      "failed": 0,
+      "metered_microusd": 0,
+      "flat_rate_calls": 164,
+      "unknown_cost_calls": 0
+    }
+  ]
+}

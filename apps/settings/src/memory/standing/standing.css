@@ -1,0 +1,19 @@
+.memory-standing { display: grid; gap: 16px; }
+.memory-standing-delivery p { margin: 0 0 12px; }
+.memory-standing-exceptions { margin: 12px 0 0; padding-left: 18px; }
+.memory-standing-list > li { padding: 14px 0; }
+.memory-standing-list > li + li { box-shadow: 0 -1px 0 var(--border); }
+.memory-standing-item { display: grid; gap: 8px; }
+.memory-standing-item p { margin: 0; }
+.memory-standing-text { font-size: 14px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.memory-standing-form { display: grid; gap: 12px; padding: 14px 16px; margin-bottom: 8px; border: 1px solid var(--border); border-radius: 10px; }
+.memory-standing-form h4 { margin: 0; font-size: 13.5px; }
+.memory-standing-form :is(select, input, textarea) { width: 100%; }
+.memory-standing > [aria-live]:empty { display: none; }
+.memory-standing-outcome:empty { display: none; }
+.memory-rules { display: grid; gap: 10px; }
+.memory-rules p { margin: 0; }
+.memory-rules-heading { margin: 8px 0 0; font-size: 13.5px; }
+.memory-rules-name { margin: 0; font-size: 14px; }
+.memory-rules-field { display: grid; gap: 4px; }
+.memory-rules-field textarea { width: 100%; font-size: 13px; line-height: 1.5; }

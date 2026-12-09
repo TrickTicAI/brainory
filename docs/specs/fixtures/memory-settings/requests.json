@@ -1,0 +1,27 @@
+{
+  "connect_account": {
+    "method": "PUT",
+    "path": "/api/memory/v1/settings/account/accounts/openrouter",
+    "if_match": "2",
+    "body": {
+      "key": "example-not-a-real-key"
+    }
+  },
+  "set_draft": {
+    "method": "PUT",
+    "path": "/api/memory/v1/settings/account/roles/writer/draft",
+    "if_match": "4",
+    "body": {
+      "choice": "claude-subscription.9b7a6c5d4e3f"
+    }
+  },
+  "set_worker": {
+    "method": "PUT",
+    "path": "/api/memory/v1/settings/account/worker",
+    "if_match": "7",
+    "body": {
+      "models": true,
+      "cloud": true
+    }
+  }
+}

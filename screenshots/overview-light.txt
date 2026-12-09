@@ -1,0 +1,47 @@
+Memory
+MEMORY
+Summary
+Library
+Review
+Recall lab
+EXPLORE
+Pointers
+Procedures
+Context
+Graph
+CARE
+Health
+Quality
+Capture & privacy
+Your data
+CONNECTIONS
+Connected agents
+Storage & recovery
+Setup guide
+MODELS
+Overview
+Accounts
+Models
+ACTIVITY
+Usage
+History
+Overview
+
+Which model does each memory job, and whether it is working.
+
+Memory has no models yet
+
+Memory still saves and finds notes by their exact words. Three steps turn on search by meaning and automatic memories.
+
+Get started
+Connect an account
+Paste an API key or sign in with a subscription. OpenRouter covers every role with one key.
+Connect an account
+Pick models
+Choose a model for each of the four roles: Search, Ranking, Writer and Judge.
+Test and apply
+Each choice is tested with a real call first. Apply then turns it on for every project.
+Auto
+Light
+Dark
+Sign out

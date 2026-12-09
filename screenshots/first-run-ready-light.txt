@@ -1,0 +1,47 @@
+Set up Memory
+Password
+(Done)
+Database
+(Done)
+Address
+(Done)
+Account
+(Done)
+Models
+(Done)
+Coding agent
+(Done)
+7
+Ready
+(Now)
+Memory is ready
+
+Everything is set up. Your coding agent remembers from its next session on.
+
+Done
+Where things stand
+Your password is set.
+Done
+The database is reachable and up to date.
+Done
+How you reach Memory is chosen.
+Done
+An account is connected.
+Done
+Every role has a tested model and background work is on.
+Done
+A coding agent is connected.
+Done
+Where to change things later
+Accounts and Models
+The same pages you just used, under Models in the menu.
+Connected agents
+Every computer and agent that uses this memory, under Connections.
+Setup guide
+This guide, to change your address, replace a certificate or connect another computer.
+Back
+Open Memory
+Auto
+Light
+Dark
+Sign out

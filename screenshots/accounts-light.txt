@@ -1,0 +1,86 @@
+Set up Memory
+Password
+(Done)
+Database
+(Done)
+Address
+(Done)
+Account
+(Done)
+5
+Models
+(To do)
+6
+Coding agent
+(To do)
+7
+Ready
+(To do)
+Connect an account. Done. Continue below, or change anything here first.
+Accounts
+
+Where memory's models come from. Keys are kept encrypted and never shown again.
+
+OpenRouter
+Not checked yet
+
+One key for every role: search, ranking, writing and judging.
+
+API key
+Saved on 14 Oct 2026. It is never shown again. It has not passed a live test yet; the first model test checks it.
+Test
+Replace
+Remove
+Saved. No model uses this account yet, so the key is checked by the first model test. Pick a model that uses this account and test it.
+Used by
+No role uses this account yet.
+Pick models
+Codex subscription
+Not connected
+
+Your ChatGPT subscription through Codex, for Writer and Judge. Calls are included in the subscription.
+
+Sign-in
+You get a link and a one-time code, and approve the sign-in in your own browser.
+Sign in
+Anthropic
+Not connected
+
+Anthropic Claude models for Writer and Judge, paid per use.
+
+API key
+Create a key at console.anthropic.com under API keys. A Claude subscription token does not work here.
+Connect
+Gemini
+Not connected
+
+Google Gemini models for Writer and Judge, paid per use.
+
+API key
+Create a key in Google AI Studio at aistudio.google.com.
+Connect
+Grok
+Not connected
+
+xAI Grok models for Writer and Judge, paid per use.
+
+API key
+Create a key at console.x.ai under API keys.
+Connect
+OpenAI
+Not connected
+
+OpenAI models for Writer and Judge, paid per use.
+
+API key
+Create a key at platform.openai.com under API keys.
+Connect
+Back
+Continue
+Auto
+Light
+Dark
+Sign out
+
+
+

@@ -1,0 +1,39 @@
+Set up Memory
+Password
+(Done)
+Database
+(Done)
+Address
+(Done)
+Account
+(Done)
+Models
+(Done)
+6
+Coding agent
+(Waiting for you)
+7
+Ready
+(To do)
+Connect your coding agent
+
+One command on the computer where you use Claude Code, Codex or another coding agent. From then on it remembers across sessions.
+
+Waiting for you
+The install step
+Where is the agent?
+A computer other than this one uses your secure address.
+This computer
+Another computer
+Run this in a terminal on that computer
+It needs Python 3 and curl, installs memory for the agents it finds and reports back here. The code inside works once, until 13:24.
+curl -fsS http://127.0.0.1:44769/api/memory/v1/host/install.py | python3 - --url http://127.0.0.1:44769 --code Z8X86-LT9JE-8GARL-VR9Z2-NZ7MJ
+Copy the command
+Waiting for the command to run. This page updates by itself when it has.
+Check again
+Back
+Skip for now
+Auto
+Light
+Dark
+Sign out

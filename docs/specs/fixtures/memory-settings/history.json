@@ -1,0 +1,73 @@
+{
+  "contract": "tricktic.memory.settings.v1",
+  "items": [
+    {
+      "id": 18,
+      "kind": "index",
+      "subject": "search",
+      "action": "started",
+      "detail": {
+        "model": "openai/text-embedding-3-small",
+        "projects": 7
+      },
+      "actor": {
+        "id": "5d0c7f1e-1b1a-4c2e-9d55-0a4b8c1d2e3f",
+        "kind": "owner"
+      },
+      "changed_at": "2026-10-11T10:02:00Z"
+    },
+    {
+      "id": 17,
+      "kind": "model",
+      "subject": "search",
+      "action": "applied",
+      "detail": {
+        "model": "openai/text-embedding-3-small",
+        "previous": [
+          "voyageai/voyage-4-large"
+        ],
+        "provider": "openrouter"
+      },
+      "actor": {
+        "id": "5d0c7f1e-1b1a-4c2e-9d55-0a4b8c1d2e3f",
+        "kind": "owner"
+      },
+      "changed_at": "2026-10-11T10:02:00Z"
+    },
+    {
+      "id": 16,
+      "kind": "worker",
+      "subject": "all",
+      "action": "opened",
+      "detail": {
+        "models": true,
+        "cloud": true,
+        "projects_changed": 2,
+        "limited": false
+      },
+      "actor": {
+        "id": "5d0c7f1e-1b1a-4c2e-9d55-0a4b8c1d2e3f",
+        "kind": "owner"
+      },
+      "changed_at": "2026-10-10T14:30:12Z"
+    },
+    {
+      "id": 15,
+      "kind": "account",
+      "subject": "claude-subscription",
+      "action": "replaced",
+      "detail": {
+        "revision": 3,
+        "tested": true
+      },
+      "actor": {
+        "id": "5d0c7f1e-1b1a-4c2e-9d55-0a4b8c1d2e3f",
+        "kind": "owner"
+      },
+      "changed_at": "2026-10-09T18:02:11Z"
+    }
+  ],
+  "partial": false,
+  "limit": 100,
+  "next_cursor": null
+}

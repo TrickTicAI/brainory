@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"legacy-1","method":"recall","params":{"query":"synthetic","budget":{"max_items":8,"max_chars":8000},"include_content":true}}

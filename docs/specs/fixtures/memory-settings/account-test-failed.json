@@ -1,0 +1,22 @@
+{
+  "contract": "tricktic.memory.settings.v1",
+  "changed": false,
+  "tested": "failed",
+  "message": "The stored key failed its live test.",
+  "next_action": "Replace the key for this account.",
+  "account": {
+    "provider": "claude-subscription",
+    "title": "Claude subscription",
+    "connection": "setup_token",
+    "connected": true,
+    "sign_in_again": false,
+    "verified": false,
+    "revision": 3,
+    "verified_at": null,
+    "replaced_at": "2026-10-09T18:02:11Z",
+    "used_by": [
+      "writer",
+      "judge"
+    ]
+  }
+}

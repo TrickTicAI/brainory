@@ -1,0 +1,14 @@
+{
+  "contract": "tricktic.memory.settings.v1",
+  "worker": {
+    "revision": 7,
+    "models": "on",
+    "cloud": "on",
+    "projects": {
+      "total": 7,
+      "models_on": 7,
+      "cloud_on": 7
+    }
+  },
+  "message": "Background jobs call models only where this is on. Turning it off cancels queued model work; new projects copy the global setting."
+}

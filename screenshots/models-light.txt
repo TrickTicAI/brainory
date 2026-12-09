@@ -1,0 +1,107 @@
+Memory
+MEMORY
+Summary
+Library
+Review
+Recall lab
+EXPLORE
+Pointers
+Procedures
+Context
+Graph
+CARE
+Health
+Quality
+Capture & privacy
+Your data
+CONNECTIONS
+Connected agents
+Storage & recovery
+Setup guide
+MODELS
+Overview
+Accounts
+Models
+ACTIVITY
+Usage
+History
+Models
+
+One model for each role. Test a choice, then apply it to every project at once.
+
+Search
+In use
+
+Finds memories by meaning. Only models this release was tuned for are listed.
+
+Account
+Calls are billed by this account per use.
+OpenRouter
+Model
+Billed by OpenRouter at its own prices. A spending limit is set on the key, at OpenRouter.
+Voyage 4 Large
+In use now
+Voyage 4 Large through OpenRouter.
+All 3 projects use it.
+This is the model in use. Test checks that it still answers.
+Test
+Apply to every project
+Ranking
+In use
+
+Puts the best matches first. Only models this release was tuned for are listed.
+
+Account
+Calls are billed by this account per use.
+OpenRouter
+Model
+Billed by OpenRouter at its own prices. A spending limit is set on the key, at OpenRouter.
+voyageai/rerank-3
+In use now
+voyageai/rerank-3 through OpenRouter.
+All 3 projects use it.
+This is the model in use. Test checks that it still answers.
+Test
+Apply to every project
+Writer
+In use
+
+Turns session notes into memories.
+
+Account
+Calls are billed by this account per use.
+OpenRouter
+Model
+Billed by OpenRouter at its own prices. A spending limit is set on the key, at OpenRouter.
+Fixture Judge Large
+Fixture model that fails its test
+Fixture Writer Small
+In use now
+Fixture Writer Small through OpenRouter.
+All 3 projects use it.
+This is the model in use. Test checks that it still answers.
+Test
+Apply to every project
+Judge
+In use
+
+Decides what is kept and checks whether memory helped.
+
+Account
+Calls are billed by this account per use.
+OpenRouter
+Model
+Billed by OpenRouter at its own prices. A spending limit is set on the key, at OpenRouter.
+Fixture Judge Large
+Fixture model that fails its test
+Fixture Writer Small
+In use now
+Fixture Judge Large through OpenRouter.
+All 3 projects use it.
+This is the model in use. Test checks that it still answers.
+Test
+Apply to every project
+Auto
+Light
+Dark
+Sign out

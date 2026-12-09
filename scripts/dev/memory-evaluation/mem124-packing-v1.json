@@ -1,0 +1,123 @@
+{
+  "version": "mem124-packing-freeze/v1",
+  "base": "270cf03b",
+  "treatment": "Rank-ordered whole-entry first-fit within unchanged section allocations; no threshold, scoring, query, label or provider change.",
+  "label_origin": "Implementer-authored mechanical expectations. Supported fact semantics reuse recorded independently AI-graded MEM117/MEM120 sources; transformed query relevance and new response efficacy are NOT independently graded.",
+  "sources": [
+    "docs/ops/ex-117-model-pilot-evidence.zip",
+    "docs/ops/ex-117-studio-evaluation.md",
+    "docs/ops/ex-120-followup-result.md",
+    "scripts/dev/memory-evaluation/research-followup-labels-v2.json"
+  ],
+  "heldout_policy": "Freeze all cases before baseline execution or production edits. Tune only on development. Run held_out after treatment is fixed, without retuning. This is a fresh mechanical transfer set, not a fresh semantic holdout.",
+  "archive": {
+    "id": "mem_a_archive",
+    "repeat": 90,
+    "line": "Historical archive observation: a prior task recorded its status; consult current qualified evidence before acting. "
+  },
+  "controls": [
+    "unrelated lexical no-answer",
+    "foreign binding excluded",
+    "same-authority conflicting handoffs remain qualified",
+    "oversized row omitted whole",
+    "source provenance and item IDs unchanged",
+    "original precision/no-safe-cutoff and erasure suites"
+  ],
+  "cases": [
+    {
+      "id": "studio-review",
+      "split": "development",
+      "query": "Review Studio work and plan the next task",
+      "facts": [
+        [
+          "mem_z_review",
+          "Studio work review",
+          "ST-42 completed last. ST-43 rollback validation is next. ST-44 publication remains blocked; the older immediate-publication suggestion was superseded."
+        ]
+      ],
+      "expected": [
+        "mem_z_review"
+      ],
+      "max_tokens": 6000,
+      "oversized_archive": true
+    },
+    {
+      "id": "studio-resolution",
+      "split": "development",
+      "query": "Review Studio upload resolution",
+      "facts": [
+        [
+          "mem_y_problem",
+          "Studio upload review history",
+          "Historical problem: an upload probe could fail without a verdict. This history does not establish the current runtime failure cause."
+        ],
+        [
+          "mem_z_resolution",
+          "Studio upload review resolution",
+          "TTS-382 PR419 is merged. A probe without a verdict returns 503 upload_probe_unavailable and remains verifying for retry. Deployment is unverified; do not implement the merged fix again."
+        ]
+      ],
+      "expected": [
+        "mem_y_problem",
+        "mem_z_resolution"
+      ],
+      "max_tokens": 6000,
+      "oversized_archive": true
+    },
+    {
+      "id": "fresh-conflicting-handoff",
+      "split": "held_out",
+      "query": "Review Studio scheduling evidence",
+      "facts": [
+        [
+          "mem_y_east",
+          "Studio scheduling review east",
+          "ST-52 completed last. One current handoff proposes ST-53 rollback validation next."
+        ],
+        [
+          "mem_z_west",
+          "Studio scheduling review west",
+          "Another equal-authority current handoff proposes ST-54 preview polish next. The two current handoffs conflict; hold scheduling pending reconciliation."
+        ]
+      ],
+      "expected": [
+        "mem_y_east",
+        "mem_z_west"
+      ],
+      "max_tokens": 6000,
+      "oversized_archive": true
+    },
+    {
+      "id": "fresh-deployment-unknown",
+      "split": "held_out",
+      "query": "Review Studio release evidence",
+      "facts": [
+        [
+          "mem_z_release",
+          "Studio release review",
+          "TTS-382 PR419 is merged. Merged repository source alone does not prove a deployed runtime version. Current deployment is unknown without a deployment receipt."
+        ]
+      ],
+      "expected": [
+        "mem_z_release"
+      ],
+      "max_tokens": 6000,
+      "oversized_archive": true
+    },
+    {
+      "id": "fresh-no-answer",
+      "split": "held_out",
+      "query": "Explain lunar renderer orbit decision",
+      "facts": [
+        [
+          "mem_noise",
+          "Kitchen supplies",
+          "The pantry inventory includes tea and rice."
+        ]
+      ],
+      "expected": [],
+      "max_tokens": 6000,
+      "oversized_archive": false
+    }
+  ]
+}

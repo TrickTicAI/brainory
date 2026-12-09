@@ -1,0 +1,26 @@
+{
+  "comment": "Licenses compatible with distributing TrickTic Memory under Apache-2.0. A dependency passes when its SPDX expression can be satisfied with these alone. allowed_build_only applies only to settings-site build tools, which are not shipped. OFL-1.1 covers fonts only: the settings site bundles the Inter typeface, whose license text ships beside it (fonts/Inter-OFL.txt) and is named in NOTICE.",
+  "allowed": [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "BlueOak-1.0.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "OFL-1.1",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Unlicense",
+    "Zlib"
+  ],
+  "overrides": {},
+  "allowed_build_only": [
+    "MPL-2.0"
+  ]
+}

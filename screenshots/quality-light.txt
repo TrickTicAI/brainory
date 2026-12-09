@@ -1,0 +1,108 @@
+Memory
+MEMORY
+Summary
+Library
+Review
+Recall lab
+EXPLORE
+Pointers
+Procedures
+Context
+Graph
+CARE
+Health
+Quality
+Capture & privacy
+Your data
+CONNECTIONS
+Connected agents
+Storage & recovery
+Setup guide
+MODELS
+Overview
+Accounts
+Models
+ACTIVITY
+Usage
+History
+Project
+Choose whose memory to show
+Your own memory (every project)
+checkout-service
+mobile-app
+Memory health
+Activity
+Quality
+Memory A/B test
+
+Compare sessions with automatic memory against a holdout group. The holdout share is the percentage of new sessions that receive no automatic memory.
+
+Account default for new projects
+
+Current status: Off · holdout 10%.
+
+New projects, including projects created automatically, copy this default. Existing project settings stay as shown for each project.
+
+Enable A/B test
+Holdout share (%)
+Save account default
+Project: checkout-service
+
+Current status: Off · holdout 10%.
+
+Enable A/B test
+Holdout share (%)
+Save project A/B settings
+Reload A/B settings
+Memory scorecard
+Refresh score
+
+Today so far (2026-10-14, UTC). The score can still move as today's evidence arrives. Checked 10/14/2026, 12:56:38 PM. 3 projects included.
+
+Overall
+8.9 of 10
+Target 9. 0.1 below target.
+
+Used
+10.0 of 10
+Memory reaches sessions and gets used
+Helping
+8.7 of 10
+What was recalled turned out useful
+Looked after
+8.0 of 10
+Memory is checked and cleaned up
+Trend
+Score	Since the day before	Over 7 days	Over 30 days
+Overall	up 0.5	up 0.7	up 1.4
+Used	up 0.9	up 1.1	up 1.8
+Helping	up 0.5	up 0.8	up 1.8
+Looked after	no change	no change	no change
+What is pulling the score down
+Memory growth and cleanup have not both been checked.
+The usefulness of recalled memories or measured savings are below target.
+There is no usable comparison of sessions with and without memory yet.
+This week
+New memories saved: 18
+Proposed memories rejected: 0
+Memories archived or deleted in cleanup: 0
+Latest benchmark
+
+Not available. The daily score does not include benchmark results yet.
+
+With and without memory (A/B)
+
+This scorecard format does not carry an A/B result. Whether a comparison exists is counted inside the Helping score and listed above when it is missing.
+
+By project
+checkout-service · overall 8.8 of 10
+Global memory · overall 8.9 of 10
+mobile-app · overall 9.1 of 10
+Auto
+Light
+Dark
+Sign out
+on
+10
+on
+10

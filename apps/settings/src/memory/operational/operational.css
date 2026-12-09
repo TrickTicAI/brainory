@@ -1,0 +1,41 @@
+.memory-operational {
+  overflow-wrap: anywhere;
+}
+.memory-operational fieldset {
+  min-width: 0;
+  margin-block: 1rem;
+}
+.memory-operational fieldset label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin-block: 0.7rem;
+}
+.memory-operational textarea {
+  min-height: 5rem;
+  width: 100%;
+  box-sizing: border-box;
+}
+.memory-operational-facts {
+  display: grid;
+  grid-template-columns: minmax(6rem, 1fr) minmax(0, 3fr);
+  gap: 0.3rem 0.8rem;
+}
+.memory-operational-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.memory-operational li {
+  margin-block: 0.4rem;
+}
+@media (max-width: 500px) {
+  .memory-operational-facts {
+    display: block;
+  }
+  .memory-operational-facts dt {
+    font-weight: 600;
+  }
+  .memory-operational-facts dd {
+    margin-bottom: 0.5rem;
+  }
+}

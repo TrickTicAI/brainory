@@ -1,0 +1,39 @@
+/* The memory screens' own rules. Since the redesign (EX-71) the screens are
+   built from the site's parts (styles/settings.css and styles/ui.css); what is
+   left here is what only these screens need. */
+.memory-window { color: var(--text); font-size: 13.5px; }
+/* The window takes focus to receive keys; it draws no ring of its own (EX-08). */
+.memory-window:focus, .memory-window:focus-visible, .memory-window [tabindex='-1']:focus { outline: none; }
+.memory-window :is(button, input, select, textarea, summary, a):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.memory-window [hidden] { display: none !important; }
+.memory-window p, .memory-window span { overflow-wrap: anywhere; }
+.memory-window a { color: var(--accent); text-decoration: none; }
+.memory-window a:hover { text-decoration: underline; }
+.memory-window a.st-btn:hover, .memory-window a.ui-item:hover, .memory-window a.ui-model:hover { text-decoration: none; }
+.memory-window a.ui-item, .memory-window a.ui-model { color: inherit; }
+.memory-window textarea { resize: vertical; }
+.memory-content { color: var(--text); white-space: pre-wrap; padding: 12px; background: var(--bg-sunken); border-radius: 9px; }
+.memory-error { border-left: 4px solid var(--danger); padding: 8px 12px; }
+.memory-session-indicator { font-size: 10px; flex: none; }
+.memory-context { margin: 0 0 12px; }
+
+/* Scorecard (EX-CORE-38): one headline number, three calm parts. */
+.memory-score-headline { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
+.memory-score-headline strong { font-size: 28px; line-height: 1.1; }
+.memory-score-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); gap: 8px; margin: 12px 0; padding: 0; list-style: none; }
+.memory-score-grid li { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px; }
+.memory-score-grid strong { font-size: 18px; }
+.memory-scorecard small { font-size: 12px; font-weight: 400; color: var(--text-muted); }
+.memory-score-why { color: var(--text-muted); font-size: 12px; }
+.memory-score-trend { border-collapse: collapse; max-width: 100%; }
+.memory-score-trend :is(th, td) { padding: 6px 12px 6px 0; text-align: left; font-weight: 400; }
+.memory-score-trend thead th { color: var(--text-muted); font-size: 12px; }
+
+/* The base look of plain controls and text inside memory screens (detail panels, ledgers, diagnostics). Zero specificity: any part of the site's kit wins. */
+:where(.memory-base) :where(button, input, select, textarea) { font: inherit; min-height: 34px; max-width: 100%; border: 1px solid var(--border-strong); border-radius: 9px; background-color: var(--bg-elevated); color: var(--text); padding: 6px 12px; }
+:where(.memory-base) :where(button):hover:not(:disabled) { background-color: var(--bg-hover); }
+:where(.memory-base) :where(button:disabled) { opacity: .55; }
+:where(.memory-base) :where(label) { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; }
+:where(.memory-base) :where(p) { margin: 8px 0; line-height: 1.5; }
+:where(.memory-base) :where(h2, h3, h4) { margin: 16px 0 8px; }
+:where(.memory-base) :where(section) { margin-block: 12px; }

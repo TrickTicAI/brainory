@@ -1,0 +1,23 @@
+{
+  "contract": "tricktic.memory.settings.v1",
+  "account": {
+    "provider": "codex-subscription",
+    "title": "Codex subscription",
+    "connection": "device_login",
+    "connected": false,
+    "sign_in_again": false,
+    "verified": false,
+    "revision": 0,
+    "verified_at": null,
+    "replaced_at": null,
+    "used_by": []
+  },
+  "login": {
+    "state": "pending",
+    "id": "5b0b6a52-4d0e-4e5f-9a39-0a5d3f6b8c11",
+    "verification_url": "https://auth.openai.com/codex/device",
+    "user_code": "ABCD-12345",
+    "expires_at": "2026-10-11T10:30:02Z",
+    "message": "Open the link, sign in and enter the code. This page finishes by itself."
+  }
+}

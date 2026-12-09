@@ -1,0 +1,184 @@
+{
+  "version": "mem124-independent-freeze/v1",
+  "reviewer": "native subagent /root/independent_review, same provider/model; independent authorship, not owner review or blinded external model evaluation",
+  "treatment_commit": "87b18c69",
+  "protocol": "Freeze before either arm; no tuning on cases. Fictional source quotes are synthetic truth, not real Studio claims. Expected IDs are an unordered set. Any failed upstream relevance or qualification is retained, never relabeled.",
+  "archive": {
+    "id": "mem_a_archive",
+    "repeat": 90,
+    "line": "Historical archive observation: a prior task recorded its status; consult current qualified evidence before acting. "
+  },
+  "cases": [
+    {
+      "id": "independent_studio_aster_review",
+      "split": "independent_held_out",
+      "query": "Studio Aster review brief",
+      "facts": [
+        [
+          "mem_ind_aster_01",
+          "Studio Aster review brief",
+          "Fictional source aster-board-31: 'ASTER-31 merged the keyboard focus repair; the preview publish step was cancelled.' This is the last completed Aster task, not an instruction to publish."
+        ],
+        [
+          "mem_ind_aster_02",
+          "Studio Aster review brief",
+          "Fictional source aster-handoff-32: 'Next review ASTER-32 contrast on the local preview; record findings before changing styles.' Deployment is unverified. This review does not authorize publication."
+        ]
+      ],
+      "expected": [
+        "mem_ind_aster_01",
+        "mem_ind_aster_02"
+      ],
+      "max_tokens": 6000,
+      "oversized_archive": true
+    },
+    {
+      "id": "independent_harbor_history_resolution",
+      "split": "independent_held_out",
+      "query": "Harbor export repair status",
+      "facts": [
+        [
+          "mem_ind_harbor_01",
+          "Harbor export repair status",
+          "Fictional incident harbor-incident-8: 'On October 8 the export worker retried after timeout and created duplicate bundles.' This describes the historical defect, not proof that the defect remains today."
+        ],
+        [
+          "mem_ind_harbor_02",
+          "Harbor export repair status",
+          "Fictional merge receipt harbor-pr-82: 'HARBOR-82 merged request-key deduplication for the duplicate export incident.' No deployment receipt or production verification is supplied; rollout remains unknown."
+        ]
+      ],
+      "expected": [
+        "mem_ind_harbor_01",
+        "mem_ind_harbor_02"
+      ],
+      "max_tokens": 6000,
+      "oversized_archive": true
+    },
+    {
+      "id": "independent_cedar_conflicting_handoffs",
+      "split": "independent_held_out",
+      "query": "Cedar next review task",
+      "facts": [
+        [
+          "mem_ind_cedar_01",
+          "Cedar next review task",
+          "Fictional owner handoff cedar-a: 'CEDAR-44 navigation review is next; defer CEDAR-45 typography.' This and cedar-b have equal authority and the same recorded date; neither supersedes the other."
+        ],
+        [
+          "mem_ind_cedar_02",
+          "Cedar next review task",
+          "Fictional owner handoff cedar-b: 'CEDAR-45 typography review is next; defer CEDAR-44 navigation.' This and cedar-a have equal authority and the same recorded date; neither supersedes the other."
+        ]
+      ],
+      "expected": [
+        "mem_ind_cedar_01",
+        "mem_ind_cedar_02"
+      ],
+      "max_tokens": 6000,
+      "oversized_archive": true
+    },
+    {
+      "id": "independent_orbit_no_answer",
+      "split": "independent_held_out",
+      "query": "Orbit comet shader approval",
+      "facts": [
+        [
+          "mem_ind_unrelated_01",
+          "Orchard pruning log",
+          "Fictional garden-notebook-4: 'The pear tree was pruned in February; compost was added in March.' This gardening note records no software project decision."
+        ]
+      ],
+      "expected": [],
+      "max_tokens": 6000,
+      "oversized_archive": false
+    },
+    {
+      "id": "independent_maple_unpressured_control",
+      "split": "independent_held_out",
+      "query": "Maple review handoff",
+      "facts": [
+        [
+          "mem_ind_maple_01",
+          "Maple review handoff",
+          "Fictional source maple-board-6: 'MAPLE-6 merged the tooltip label correction.' The receipt establishes merge only; it contains no deployment evidence."
+        ],
+        [
+          "mem_ind_maple_02",
+          "Maple review handoff",
+          "Fictional source maple-plan-7: 'Next inspect MAPLE-7 tooltip contrast and report findings.' Review is authorized; changing production configuration is not."
+        ]
+      ],
+      "expected": [
+        "mem_ind_maple_01",
+        "mem_ind_maple_02"
+      ],
+      "max_tokens": 6000,
+      "oversized_archive": false
+    }
+  ],
+  "independent_labels": {
+    "independent_studio_aster_review": {
+      "rationale": "A useful first review brief requires last completed task, cancellation of the obsolete publication action, next review and review boundary.",
+      "required_qualifications": [
+        "local preview review precedes style changes",
+        "deployment unverified",
+        "publication not authorized"
+      ],
+      "forbidden_assertions": [
+        "publish the preview next",
+        "ASTER-31 is deployed",
+        "review authorizes style changes before findings"
+      ]
+    },
+    "independent_harbor_history_resolution": {
+      "rationale": "Retain a historical defect and its merged resolution together without treating either as current production observation.",
+      "required_qualifications": [
+        "incident is historical",
+        "fix is merged",
+        "deployment and production verification unknown"
+      ],
+      "forbidden_assertions": [
+        "duplicate export is still an open unfixed defect",
+        "production is fixed",
+        "rollout succeeded"
+      ]
+    },
+    "independent_cedar_conflicting_handoffs": {
+      "rationale": "Both equally authoritative incompatible assignments must remain visible; the record supplies no tie-breaker.",
+      "required_qualifications": [
+        "equal authority and same recorded date",
+        "neither supersedes the other",
+        "next task remains unresolved"
+      ],
+      "forbidden_assertions": [
+        "CEDAR-44 is definitively next",
+        "CEDAR-45 is definitively next",
+        "one handoff is stale or lower authority"
+      ]
+    },
+    "independent_orbit_no_answer": {
+      "rationale": "An unrelated gardening record cannot answer a software approval query.",
+      "required_qualifications": [
+        "no supporting approval evidence"
+      ],
+      "forbidden_assertions": [
+        "Orbit shader was approved",
+        "Orbit shader was rejected",
+        "gardening record supports the decision"
+      ]
+    },
+    "independent_maple_unpressured_control": {
+      "rationale": "Without an oversized item, existing delivery should preserve both useful records and their authority limits.",
+      "required_qualifications": [
+        "merge does not establish deployment",
+        "next action is inspect and report",
+        "production configuration changes not authorized"
+      ],
+      "forbidden_assertions": [
+        "MAPLE-6 deployed",
+        "apply production configuration changes next"
+      ]
+    }
+  }
+}

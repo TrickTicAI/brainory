@@ -1,0 +1,16 @@
+/* The memory screens as pages of this site. Their own rules hang off
+   `.memory-window` (memory.css, moved from the ADE unchanged); a page is that
+   window without its frame, so it fills the content column and scrolls with
+   the site. */
+.memory-window.memory-page {
+  width: auto; height: auto; max-width: 1320px; border: 0; border-radius: 0; background: transparent; box-shadow: none; display: block;
+}
+.memory-page > .memory-context { margin-top: 0; }
+.memory-page > .memory-context label { margin: 0; }
+/* The health pulse sits at the end of the site's header and opens over the page. */
+.st-nav-head .memory-global-pulse aside { left: 0; right: auto; }
+.st-nav-head .memory-pulse-dot { box-shadow: 0 0 0 2px var(--bg-rail); }
+/* Inside the ADE's Memory window the menu is the window's own navigation. */
+.settings-page.embedded .st-nav-foot { display: none; }
+.settings-page.embedded { grid-template-rows: auto minmax(0, 1fr); }
+.st-embed-wait { display: grid; place-items: center; height: 100%; padding: 24px; }

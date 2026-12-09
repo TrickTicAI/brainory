@@ -1,0 +1,36 @@
+/* The two ADE parts the memory screens used from outside their module, copied
+   in the same look (example-project apps/web/src/workspace-kit/search-field.css
+   and window-sheet.css at 5725c08e1). Copied, not imported: the memory service
+   builds without an ADE checkout. */
+.search-field {
+  display: flex; align-items: center; gap: 8px; min-width: 0; height: 34px; padding: 0 5px 0 11px;
+  border: 1px solid var(--border); border-radius: 11px; background: var(--st-inset, var(--bg-elevated)); color: var(--text-faint);
+  cursor: text;
+}
+/* The screens stack a label over its field; this label is the field itself. */
+.memory-window label.search-field { flex-direction: row; align-items: center; gap: 8px; margin: 0; }
+.search-field:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); color: var(--text-muted); }
+.search-field > .search-field-icon { display: grid; flex: none; }
+.memory-window .search-field > input, .search-field > input {
+  flex: 1 1 auto; min-width: 0; min-height: 0; height: 30px; padding: 0; border: 0; border-radius: 0;
+  background: transparent; color: var(--text); font: inherit; font-size: 12.5px; outline: none; box-shadow: none;
+  text-overflow: ellipsis;
+}
+.memory-window .search-field > input:focus-visible, .search-field > input:focus-visible { outline: none; box-shadow: none; }
+.search-field > input::-webkit-search-cancel-button { display: none; }
+.search-field > input::placeholder { color: var(--text-faint); text-overflow: ellipsis; }
+.memory-window .search-field-clear, .search-field-clear {
+  display: grid; place-items: center; flex: none; width: 24px; height: 24px; min-height: 0; padding: 0;
+  border: 0; border-radius: 7px; background: transparent; color: var(--text-muted); cursor: pointer;
+}
+.search-field-clear:hover { background: var(--bg-hover); color: var(--text); }
+.search-field-clear:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; }
+
+/* The failure card of the memory screens, in the page. */
+.window-sheet-layer { display: grid; place-items: center; padding: 48px 16px; }
+.modal.window-sheet { display: grid; justify-items: center; gap: 8px; width: min(380px, 100%); padding: 24px 22px 20px; text-align: center; animation: none; }
+.window-sheet-icon { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 12px; background: var(--st-inset, var(--bg-elevated)); color: var(--accent); }
+.window-sheet[data-error] .window-sheet-icon { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.window-sheet h2 { margin: 4px 0 0; font-size: 15px; font-weight: 750; }
+.window-sheet p { margin: 0; color: var(--text-muted); font-size: 12.5px; line-height: 1.5; }
+.window-sheet-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 8px; }

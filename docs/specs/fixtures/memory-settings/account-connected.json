@@ -1,0 +1,22 @@
+{
+  "contract": "tricktic.memory.settings.v1",
+  "changed": true,
+  "tested": "passed",
+  "message": "Connected after a passing live test. Every project uses this key on its next call.",
+  "next_action": null,
+  "account": {
+    "provider": "openrouter",
+    "title": "OpenRouter",
+    "connection": "api_key",
+    "connected": true,
+    "sign_in_again": false,
+    "verified": true,
+    "revision": 3,
+    "verified_at": "2026-10-11T10:15:02Z",
+    "replaced_at": "2026-10-11T10:15:02Z",
+    "used_by": [
+      "search",
+      "ranking"
+    ]
+  }
+}

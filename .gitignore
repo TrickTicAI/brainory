@@ -1,0 +1,25 @@
+.env
+.env.*
+!.env.example
+.local/
+.codex/
+.claude/
+.gemini/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+node_modules/
+target/
+dist/
+# The built settings site is committed: the service embeds it, so no build needs Node.
+!apps/settings/dist/
+coverage/
+*.sqlite
+*.sqlite3
+*.db
+*.log
+.DS_Store
+Thumbs.db
+
+.validation/results/

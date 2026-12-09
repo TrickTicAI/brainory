@@ -1,0 +1,684 @@
+{
+  "health": {
+    "state": "degraded",
+    "enabled": true,
+    "checked_at": "2026-09-28T00:00:00Z",
+    "revision": 4,
+    "allowed_actions": [
+      "configure"
+    ],
+    "configuration": {
+      "enabled": true,
+      "stale_after_hours": 24
+    },
+    "pending_refresh": false,
+    "alarm": {
+      "banner_snooze_hours": 1,
+      "renotify_after_hours": 24
+    },
+    "reasons": [
+      {
+        "code": "usefulness_judge_bad_json",
+        "component": "usefulness_judge",
+        "observed_at": "2026-09-28T00:00:00Z",
+        "message": "RAW_DIAGNOSTIC_SENTINEL",
+        "candidate_id": "candidate-edit",
+        "setup_step": "models"
+      }
+    ],
+    "silence": {
+      "window_hours": 24,
+      "injections_in_window": 8,
+      "activity_in_window": 12,
+      "last_injection_at": "2026-09-28T00:00:00Z",
+      "last_activity_at": "2026-09-28T00:00:00Z"
+    },
+    "components": {
+      "candidate_judge": {
+        "status": "degraded",
+        "pending_unjudged": 3,
+        "pending_unsure": 1,
+        "pending_unavailable": 2,
+        "pending_deferred": 1,
+        "judged_24h": 8,
+        "judge_backlog_hours": 4
+      },
+      "usefulness_judge": {
+        "status": "failed",
+        "bad_json": 2,
+        "total": 10,
+        "bad_json_share": 0.2,
+        "last_error": "RAW_DIAGNOSTIC_SENTINEL"
+      },
+      "learned_rerank": {
+        "status": "disabled"
+      }
+    },
+    "activity": [
+      {
+        "id": "work-judge",
+        "stage": "proposed",
+        "state": "failed",
+        "purpose": "user",
+        "at": "2026-09-28T00:00:00Z",
+        "reason_code": "judge_failed",
+        "candidate_id": "candidate-edit",
+        "job_id": "job-judge",
+        "setup_step": "models",
+        "revision": 2,
+        "allowed_actions": [
+          "retry",
+          "cancel"
+        ]
+      },
+      {
+        "id": "work-paused",
+        "stage": "captured",
+        "state": "rejected",
+        "purpose": "user",
+        "reason_code": "policy_paused",
+        "job_id": "job-paused"
+      },
+      {
+        "id": "work-off",
+        "stage": "captured",
+        "state": "stalled",
+        "purpose": "user",
+        "reason_code": "off_scope"
+      },
+      {
+        "id": "work-excluded",
+        "stage": "captured",
+        "state": "rejected",
+        "purpose": "user",
+        "reason_code": "excluded_path"
+      },
+      {
+        "id": "work-setup",
+        "stage": "used",
+        "state": "succeeded",
+        "purpose": "setup"
+      },
+      {
+        "id": "work-internal",
+        "stage": "used",
+        "state": "succeeded",
+        "purpose": "internal"
+      },
+      {
+        "id": "work-replay",
+        "stage": "used",
+        "state": "succeeded",
+        "purpose": "replay"
+      },
+      {
+        "id": "work-probe",
+        "stage": "used",
+        "state": "succeeded",
+        "purpose": "probe"
+      }
+    ],
+    "population": {
+      "purpose": "user",
+      "excluded": [
+        "probe",
+        "internal",
+        "setup",
+        "replay"
+      ],
+      "retired_labels_excluded": true
+    }
+  },
+  "scoreboard": {
+    "window": {
+      "generated_at": "2026-09-28T00:00:00Z",
+      "window_start": "2026-09-01T00:00:00Z",
+      "window_end": "2026-09-28T00:00:00Z",
+      "window_days": 30,
+      "bucket": "day"
+    },
+    "population": {
+      "purpose": "user",
+      "excluded": [
+        "probe",
+        "internal",
+        "setup",
+        "replay"
+      ],
+      "retired_labels_excluded": true
+    },
+    "corpus": {
+      "active_items": 4,
+      "stale_items": 1,
+      "added_in_window": 2
+    },
+    "usefulness": {
+      "injections": 10,
+      "decided_injections": 4,
+      "positive": 2,
+      "negative": 1,
+      "mixed": 1,
+      "unknown": 6,
+      "usefulness_rate": 0.5,
+      "usefulness_coverage": 0.4
+    },
+    "promotion": {
+      "candidates": 12,
+      "pending": 4,
+      "deferred": 2,
+      "promoted": 3,
+      "rejected": 2,
+      "merged": 1,
+      "promotion_rate": 0.6666666666666666
+    },
+    "retrieval": {
+      "latest": {
+        "status": "completed",
+        "passed": true,
+        "regressed": false,
+        "evaluated_cases": 6,
+        "k": 5,
+        "f1_at_k": 0.8,
+        "hit_rate": 0.9,
+        "completed_at": "2026-09-28T00:00:00Z"
+      },
+      "evals_in_window": 2,
+      "regressions_in_window": 0
+    },
+    "pipeline": {
+      "last_judge_run": {
+        "status": "failed",
+        "updated_at": "2026-09-28T00:00:00Z",
+        "last_error": "RAW_DIAGNOSTIC_SENTINEL"
+      },
+      "failed_jobs": 2,
+      "stranded_jobs": 1,
+      "consolidation_embedding": {
+        "status": "degraded",
+        "embedding_deferred": 4,
+        "distilled": 0,
+        "reembedded": 0,
+        "starvation_streak": 3,
+        "starvation_streak_threshold": 3
+      }
+    },
+    "live_quality": {
+      "measured_event_type": "memory.mcp.recalled",
+      "exclusions": {
+        "synthetic_probes": true,
+        "clients": [
+          "probe"
+        ]
+      },
+      "rolling": [
+        {
+          "window_days": 1,
+          "totals": {
+            "recalls": 10,
+            "cache_hits": 2,
+            "cache_hit_rate": 0.2,
+            "recalls_with_items": 6,
+            "injected_rate": 0.6,
+            "empty_recalls": 4,
+            "empty_rate": 0.4,
+            "empty_reasons": [
+              {
+                "reason": "no_relevant_items",
+                "recalls": 4
+              }
+            ],
+            "degraded_recalls": 2,
+            "degraded_share": 0.2,
+            "degradation": [
+              {
+                "stage": "rerank",
+                "reason": "timeout",
+                "recalls": 2
+              }
+            ],
+            "rerank": {
+              "requested": 10,
+              "applied": 8,
+              "timed_out": 2,
+              "timeout_share": 0.2,
+              "latency_samples": 10,
+              "latency_p50_ms": 25,
+              "latency_p95_ms": 80,
+              "top_change_eligible": 8,
+              "top_changed": 2,
+              "top_changed_share": 0.25
+            }
+          },
+          "by_client": [
+            {
+              "recalls": 10,
+              "cache_hits": 2,
+              "cache_hit_rate": 0.2,
+              "recalls_with_items": 6,
+              "injected_rate": 0.6,
+              "empty_recalls": 4,
+              "empty_rate": 0.4,
+              "empty_reasons": [
+                {
+                  "reason": "no_relevant_items",
+                  "recalls": 4
+                }
+              ],
+              "degraded_recalls": 2,
+              "degraded_share": 0.2,
+              "degradation": [
+                {
+                  "stage": "rerank",
+                  "reason": "timeout",
+                  "recalls": 2
+                }
+              ],
+              "rerank": {
+                "requested": 10,
+                "applied": 8,
+                "timed_out": 2,
+                "timeout_share": 0.2,
+                "latency_samples": 10,
+                "latency_p50_ms": 25,
+                "latency_p95_ms": 80,
+                "top_change_eligible": 8,
+                "top_changed": 2,
+                "top_changed_share": 0.25
+              },
+              "client": "hook"
+            }
+          ],
+          "by_agent": [
+            {
+              "recalls": 10,
+              "cache_hits": 2,
+              "cache_hit_rate": 0.2,
+              "recalls_with_items": 6,
+              "injected_rate": 0.6,
+              "empty_recalls": 4,
+              "empty_rate": 0.4,
+              "empty_reasons": [
+                {
+                  "reason": "no_relevant_items",
+                  "recalls": 4
+                }
+              ],
+              "degraded_recalls": 2,
+              "degraded_share": 0.2,
+              "degradation": [
+                {
+                  "stage": "rerank",
+                  "reason": "timeout",
+                  "recalls": 2
+                }
+              ],
+              "rerank": {
+                "requested": 10,
+                "applied": 8,
+                "timed_out": 2,
+                "timeout_share": 0.2,
+                "latency_samples": 10,
+                "latency_p50_ms": 25,
+                "latency_p95_ms": 80,
+                "top_change_eligible": 8,
+                "top_changed": 2,
+                "top_changed_share": 0.25
+              },
+              "agent": "codex"
+            }
+          ]
+        },
+        {
+          "window_days": 7,
+          "totals": {
+            "recalls": 10,
+            "cache_hits": 2,
+            "cache_hit_rate": 0.2,
+            "recalls_with_items": 6,
+            "injected_rate": 0.6,
+            "empty_recalls": 4,
+            "empty_rate": 0.4,
+            "empty_reasons": [
+              {
+                "reason": "no_relevant_items",
+                "recalls": 4
+              }
+            ],
+            "degraded_recalls": 2,
+            "degraded_share": 0.2,
+            "degradation": [
+              {
+                "stage": "rerank",
+                "reason": "timeout",
+                "recalls": 2
+              }
+            ],
+            "rerank": {
+              "requested": 10,
+              "applied": 8,
+              "timed_out": 2,
+              "timeout_share": 0.2,
+              "latency_samples": 10,
+              "latency_p50_ms": 25,
+              "latency_p95_ms": 80,
+              "top_change_eligible": 8,
+              "top_changed": 2,
+              "top_changed_share": 0.25
+            }
+          },
+          "by_client": [
+            {
+              "recalls": 10,
+              "cache_hits": 2,
+              "cache_hit_rate": 0.2,
+              "recalls_with_items": 6,
+              "injected_rate": 0.6,
+              "empty_recalls": 4,
+              "empty_rate": 0.4,
+              "empty_reasons": [
+                {
+                  "reason": "no_relevant_items",
+                  "recalls": 4
+                }
+              ],
+              "degraded_recalls": 2,
+              "degraded_share": 0.2,
+              "degradation": [
+                {
+                  "stage": "rerank",
+                  "reason": "timeout",
+                  "recalls": 2
+                }
+              ],
+              "rerank": {
+                "requested": 10,
+                "applied": 8,
+                "timed_out": 2,
+                "timeout_share": 0.2,
+                "latency_samples": 10,
+                "latency_p50_ms": 25,
+                "latency_p95_ms": 80,
+                "top_change_eligible": 8,
+                "top_changed": 2,
+                "top_changed_share": 0.25
+              },
+              "client": "hook"
+            }
+          ],
+          "by_agent": [
+            {
+              "recalls": 10,
+              "cache_hits": 2,
+              "cache_hit_rate": 0.2,
+              "recalls_with_items": 6,
+              "injected_rate": 0.6,
+              "empty_recalls": 4,
+              "empty_rate": 0.4,
+              "empty_reasons": [
+                {
+                  "reason": "no_relevant_items",
+                  "recalls": 4
+                }
+              ],
+              "degraded_recalls": 2,
+              "degraded_share": 0.2,
+              "degradation": [
+                {
+                  "stage": "rerank",
+                  "reason": "timeout",
+                  "recalls": 2
+                }
+              ],
+              "rerank": {
+                "requested": 10,
+                "applied": 8,
+                "timed_out": 2,
+                "timeout_share": 0.2,
+                "latency_samples": 10,
+                "latency_p50_ms": 25,
+                "latency_p95_ms": 80,
+                "top_change_eligible": 8,
+                "top_changed": 2,
+                "top_changed_share": 0.25
+              },
+              "agent": "codex"
+            }
+          ]
+        },
+        {
+          "window_days": 30,
+          "totals": {
+            "recalls": 10,
+            "cache_hits": 2,
+            "cache_hit_rate": 0.2,
+            "recalls_with_items": 6,
+            "injected_rate": 0.6,
+            "empty_recalls": 4,
+            "empty_rate": 0.4,
+            "empty_reasons": [
+              {
+                "reason": "no_relevant_items",
+                "recalls": 4
+              }
+            ],
+            "degraded_recalls": 2,
+            "degraded_share": 0.2,
+            "degradation": [
+              {
+                "stage": "rerank",
+                "reason": "timeout",
+                "recalls": 2
+              }
+            ],
+            "rerank": {
+              "requested": 10,
+              "applied": 8,
+              "timed_out": 2,
+              "timeout_share": 0.2,
+              "latency_samples": 10,
+              "latency_p50_ms": 25,
+              "latency_p95_ms": 80,
+              "top_change_eligible": 8,
+              "top_changed": 2,
+              "top_changed_share": 0.25
+            }
+          },
+          "by_client": [
+            {
+              "recalls": 10,
+              "cache_hits": 2,
+              "cache_hit_rate": 0.2,
+              "recalls_with_items": 6,
+              "injected_rate": 0.6,
+              "empty_recalls": 4,
+              "empty_rate": 0.4,
+              "empty_reasons": [
+                {
+                  "reason": "no_relevant_items",
+                  "recalls": 4
+                }
+              ],
+              "degraded_recalls": 2,
+              "degraded_share": 0.2,
+              "degradation": [
+                {
+                  "stage": "rerank",
+                  "reason": "timeout",
+                  "recalls": 2
+                }
+              ],
+              "rerank": {
+                "requested": 10,
+                "applied": 8,
+                "timed_out": 2,
+                "timeout_share": 0.2,
+                "latency_samples": 10,
+                "latency_p50_ms": 25,
+                "latency_p95_ms": 80,
+                "top_change_eligible": 8,
+                "top_changed": 2,
+                "top_changed_share": 0.25
+              },
+              "client": "hook"
+            }
+          ],
+          "by_agent": [
+            {
+              "recalls": 10,
+              "cache_hits": 2,
+              "cache_hit_rate": 0.2,
+              "recalls_with_items": 6,
+              "injected_rate": 0.6,
+              "empty_recalls": 4,
+              "empty_rate": 0.4,
+              "empty_reasons": [
+                {
+                  "reason": "no_relevant_items",
+                  "recalls": 4
+                }
+              ],
+              "degraded_recalls": 2,
+              "degraded_share": 0.2,
+              "degradation": [
+                {
+                  "stage": "rerank",
+                  "reason": "timeout",
+                  "recalls": 2
+                }
+              ],
+              "rerank": {
+                "requested": 10,
+                "applied": 8,
+                "timed_out": 2,
+                "timeout_share": 0.2,
+                "latency_samples": 10,
+                "latency_p50_ms": 25,
+                "latency_p95_ms": 80,
+                "top_change_eligible": 8,
+                "top_changed": 2,
+                "top_changed_share": 0.25
+              },
+              "agent": "codex"
+            }
+          ]
+        }
+      ],
+      "daily": [
+        {
+          "day": "2026-09-28",
+          "totals": {
+            "recalls": 10,
+            "cache_hits": 2,
+            "cache_hit_rate": 0.2,
+            "recalls_with_items": 6,
+            "injected_rate": 0.6,
+            "empty_recalls": 4,
+            "empty_rate": 0.4,
+            "empty_reasons": [
+              {
+                "reason": "no_relevant_items",
+                "recalls": 4
+              }
+            ],
+            "degraded_recalls": 2,
+            "degraded_share": 0.2,
+            "degradation": [
+              {
+                "stage": "rerank",
+                "reason": "timeout",
+                "recalls": 2
+              }
+            ],
+            "rerank": {
+              "requested": 10,
+              "applied": 8,
+              "timed_out": 2,
+              "timeout_share": 0.2,
+              "latency_samples": 10,
+              "latency_p50_ms": 25,
+              "latency_p95_ms": 80,
+              "top_change_eligible": 8,
+              "top_changed": 2,
+              "top_changed_share": 0.25
+            }
+          },
+          "by_client": [],
+          "by_agent": []
+        }
+      ],
+      "causal_ab": {
+        "eval_id": "memeffeval_fixture",
+        "completed_at": "2026-09-28T00:00:00Z",
+        "status": "no_data",
+        "no_data_reason": "too_few_outcomes",
+        "conclusion": "no_data",
+        "min_sessions_per_arm": 10,
+        "arms": {
+          "injected": {
+            "sessions": 4,
+            "outcome_sessions": 2,
+            "token_sessions": 2,
+            "effort_sessions": 2,
+            "evaluated_sessions": 2,
+            "median_tokens": 30,
+            "median_explore_calls": 2,
+            "pass_rate": 0.5
+          },
+          "withheld": {
+            "sessions": 4,
+            "outcome_sessions": 2,
+            "token_sessions": 2,
+            "effort_sessions": 2,
+            "evaluated_sessions": 2,
+            "median_tokens": 30,
+            "median_explore_calls": 2,
+            "pass_rate": 0.5
+          }
+        },
+        "token_savings_ratio": null,
+        "explore_savings_ratio": null,
+        "pass_rate_lift": null
+      },
+      "thresholds": {
+        "rerank_timeout_share": 0.1,
+        "rerank_timeout_min_requested": 10,
+        "causal_no_data_min_sessions_per_arm": 10
+      },
+      "alarms": []
+    },
+    "task_ready": null,
+    "traffic_14d": [
+      {
+        "day": "2026-09-28",
+        "hook": 10,
+        "run": 2,
+        "mcp": 3,
+        "cli": 200
+      }
+    ],
+    "outcome_health": {
+      "components": {
+        "corpus_composition": {
+          "status": "healthy",
+          "active_items": 0
+        },
+        "pretool_yield": {
+          "status": "healthy",
+          "samples": 0,
+          "minimum_samples": 50
+        },
+        "agent_use": {
+          "status": "healthy",
+          "agents": [],
+          "minimum_sessions": 20
+        },
+        "job_failure_rate": {
+          "status": "healthy",
+          "jobs": [],
+          "minimum_samples": 10
+        }
+      },
+      "reasons": []
+    }
+  }
+}

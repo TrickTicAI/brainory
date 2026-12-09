@@ -1,0 +1,35 @@
+{
+  "contract": "tricktic.memory.settings.v1",
+  "index": {
+    "state": "running",
+    "revision": 1,
+    "model": {
+      "choice": "openrouter.a41c09e2b6f3",
+      "provider": "openrouter",
+      "model": "openai/text-embedding-3-small",
+      "name": "OpenAI: Text Embedding 3 Small"
+    },
+    "started_at": "2026-10-11T10:02:00Z",
+    "finished_at": null,
+    "projects": {
+      "total": 7,
+      "ready": 3,
+      "indexing": 2,
+      "waiting": 1,
+      "blocked": 1,
+      "failed": 0
+    },
+    "memories": {
+      "total": 2140,
+      "indexed": 1260
+    },
+    "problems": [
+      {
+        "project": "example-notes",
+        "state": "blocked",
+        "reason": "Background model access is off for this project, or its model rules or account key do not allow the Search model."
+      }
+    ],
+    "message": "Re-indexing. Search keeps using each project's old index until its new one is complete."
+  }
+}

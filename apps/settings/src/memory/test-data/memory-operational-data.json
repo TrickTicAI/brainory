@@ -1,0 +1,133 @@
+{
+  "pointer": {
+    "id": "memptr_one",
+    "label": "Resolver runbook",
+    "memory_item_id": "fact-1",
+    "scope": { "type": "project", "id": "synthetic-project" },
+    "current_revision_id": "ptr-rev-1",
+    "status": "stale",
+    "resolver_kind": "project",
+    "resolver_target_id": "project-one",
+    "paths": ["docs/old.md"],
+    "object_refs": [],
+    "updated_at": "2026-09-26T10:00:00Z",
+    "allowed_actions": ["validations", "repair"],
+    "host_state": "online",
+    "applicability": {
+      "kind": "workspace",
+      "workspace_id": "workspace-a",
+      "observation_id": "observation-a",
+      "commit": "commit-a",
+      "provenance": "host observation"
+    },
+    "latest_validation": {
+      "id": "validation-old",
+      "pointer_id": "memptr_one",
+      "pointer_revision_id": "old-revision",
+      "host_id": "host_one",
+      "project_observation_id": "observation-b",
+      "status": "succeeded",
+      "evidence_status": "matched",
+      "requested_at": "2026-09-26T10:00:00Z",
+      "completed_at": "2026-09-26T10:00:01Z",
+      "targets": [
+        {
+          "target_id": "docs/old.md",
+          "kind": "path",
+          "status": "active",
+          "reason_code": "matched",
+          "evidence_fingerprint": "fixture-fingerprint"
+        }
+      ],
+      "applicability": {
+        "kind": "workspace",
+        "workspace_id": "workspace-b",
+        "observation_id": "observation-b",
+        "commit": "commit-b",
+        "provenance": "other worktree"
+      }
+    }
+  },
+  "procedure": {
+    "id": "memproc_one",
+    "title": "Release checklist",
+    "memory_item_id": "fact-1",
+    "scope": { "type": "project", "id": "synthetic-project" },
+    "revision": "procedure-rev-1",
+    "status": "active",
+    "steps": ["Inspect the authorized release candidate", "Run focused checks and inspect the receipt"],
+    "success_criteria": ["Receipt identifies the reviewed commit"],
+    "skill_version_id": "skillver_owned",
+    "workflow_resource_id": "res_owned",
+    "linkage_state": "available",
+    "updated_at": "2026-09-26T10:00:00Z",
+    "successful_outcomes": 0,
+    "failed_outcomes": 1,
+    "allowed_actions": ["outcomes"],
+    "latest_outcome": {
+      "id": "outcome-old",
+      "procedure_id": "memproc_one",
+      "run_id": "run_old",
+      "status": "failed",
+      "notes": "Prior revision failed its checks",
+      "created_at": "2026-09-25T10:00:00Z"
+    }
+  },
+  "pack": {
+    "pack_id": "ctxpack_fixture",
+    "schema_version": "task-context/v1",
+    "data_policy": "contextual_data_not_instructions",
+    "generated_at": "2026-09-26T10:00:00Z",
+    "reference_snapshot": {
+      "repository": "synthetic-project",
+      "derived_from_commit": "commit-b",
+      "head_commit": "commit-a",
+      "indexed_at": "2026-09-25T10:00:00Z",
+      "freshness_state": "stale"
+    },
+    "budget": { "max_tokens": 4000, "used_tokens": 200, "truncated": true, "estimator": "fixture" },
+    "warnings": ["Task source adapter unavailable"],
+    "sections": {
+      "code_anchors": {
+        "status": "partial",
+        "status_reason": "stale_index",
+        "budget": { "omitted_entries": 1 },
+        "entries": [
+          {
+            "entry_id": "anchor-one",
+            "path": "src/release.rs",
+            "summary": "Stored route anchor",
+            "provenance": [
+              {
+                "plane": "reference",
+                "source_kind": "repository_file",
+                "source_ref": "reference-one",
+                "revision": "source-rev-1",
+                "derived_from_commit": "commit-b",
+                "path": "src/release.rs"
+              }
+            ]
+          }
+        ]
+      },
+      "experiential_gotchas": {
+        "status": "complete",
+        "entries": [
+          {
+            "entry_id": "gotcha-one",
+            "summary": "Review retained evidence",
+            "memory_item_id": "fact-1",
+            "provenance": [
+              {
+                "plane": "experiential",
+                "source_kind": "memory_item",
+                "source_ref": "fact-1",
+                "revision": "1"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

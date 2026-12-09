@@ -1,0 +1,339 @@
+//! EX-184: owner rules reach a task start by theme, then reranker, from the
+//! store; an agent fetches a theme's rules through recall.
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+fn space() -> ModelSpace {
+    ModelSpace {
+        model: "fixture".into(),
+        revision: "rules".into(),
+        dimensions: 4,
+        normalization: "unit".into(),
+        query_encoding: "query".into(),
+        document_encoding: "document".into(),
+        assignment_revision: 1,
+    }
+}
+
+/// Text about git, checks or reporting points one way; anything else another.
+fn direction(text: &str) -> Vec<f64> {
+    let t = text.to_lowercase();
+    if t.contains("git") || t.contains("worktree") {
+        vec![1.0, 0.0, 0.0, 0.0]
+    } else if t.contains("check") || t.contains("test") {
+        vec![0.0, 1.0, 0.0, 0.0]
+    } else if t.contains("report") {
+        vec![0.0, 0.0, 1.0, 0.0]
+    } else {
+        vec![0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+struct Model {
+    rerank_fails: AtomicBool,
+}
+#[async_trait::async_trait]
+impl provider::Provider for Model {
+    fn space(&self) -> ModelSpace {
+        space()
+    }
+    fn cloud(&self) -> bool {
+        false
+    }
+    async fn embed(&self, q: &str) -> std::result::Result<provider::Embedding, ()> {
+        Ok(provider::Embedding {
+            space: space(),
+            vector: direction(q),
+        })
+    }
+    /// A rule applies when it shares a direction with the query.
+    async fn rerank(
+        &self,
+        q: &str,
+        docs: &[provider::Document],
+    ) -> std::result::Result<Vec<(String, f32)>, ()> {
+        if self.rerank_fails.load(Ordering::SeqCst) {
+            return Err(());
+        }
+        Ok(docs
+            .iter()
+            .map(|d| {
+                let same = direction(&d.title) == direction(q) && direction(q)[3] == 0.0;
+                (d.id.clone(), if same { 0.9 } else { 0.1 })
+            })
+            .collect())
+    }
+}
+
+const RULES: [(&str, &str); 4] = [
+    ("Use one worktree per task", "Git and worktrees"),
+    ("Run focused checks only", "Validation and CI gates"),
+    ("Report results in the browser", "Reporting to the owner"),
+    ("Answer in English", "every task"),
+];
+
+async fn global(model: Arc<Model>) -> (Fixture, Vec<Record>) {
+    let mut g = empty_fixture().await;
+    g.scope = Scope {
+        scope_type: "global_user".into(),
+        upstream_project_id: "fixture-global".into(),
+        repository_id: None,
+        ..g.scope.clone()
+    };
+    sqlx::query("UPDATE memory_facade_bindings SET repository_id=NULL,scope_type='global_user',upstream_project_id='fixture-global' WHERE id=$1")
+        .bind(g.scope.binding_id).execute(&g.pool).await.unwrap();
+    let mut records = vec![];
+    let mut items = vec![];
+    for (n, (title, _)) in RULES.iter().enumerate() {
+        let mut r = g.record.clone();
+        r.id = format!("mem_rule_{n}");
+        r.lineage_id = Uuid::new_v4();
+        r.scope_type = "global_user".into();
+        r.scope_id = "fixture-global".into();
+        r.applicability = Applicability::OwnerPreference;
+        r.title = (*title).into();
+        r.summary = (*title).into();
+        r.content = (*title).into();
+        let mut v = version(r.clone());
+        v.sources[0].id = format!("source-rule-{n}");
+        items.push(v);
+        records.push(r);
+    }
+    import(&g, items).await.unwrap();
+    sqlx::query("INSERT INTO memory_retrieval_config(binding_id,model_space,provider_allowed) VALUES($1,$2,true)")
+        .bind(g.scope.binding_id).bind(json!(space())).execute(&g.pool).await.unwrap();
+    for r in &records {
+        sqlx::query("INSERT INTO memory_retrieval_vectors(tenant_id,item_id,item_revision,model_space,embedding) VALUES($1,$2,$3,$4,$5)")
+            .bind(g.scope.tenant_id).bind(&r.id).bind(r.revision).bind(json!(space())).bind(direction(&r.title))
+            .execute(&g.pool).await.unwrap();
+    }
+    let themes = [
+        ("every task", "Applies whatever the work"),
+        ("Git and worktrees", "Branches, worktrees, git history"),
+        ("Validation and CI gates", "Tests and checks"),
+        ("Reporting to the owner", "How results are reported"),
+    ];
+    for (position, (name, description)) in themes.iter().enumerate() {
+        sqlx::query("INSERT INTO memory_rule_themes(binding_id,name,description,position) VALUES($1,$2,$3,$4)")
+            .bind(g.scope.binding_id).bind(name).bind(description).bind(position as i32).execute(&g.pool).await.unwrap();
+    }
+    for (r, (_, theme)) in records.iter().zip(RULES) {
+        sqlx::query("INSERT INTO memory_rule_tags(tenant_id,binding_id,lineage_id,item_revision,themes,source) VALUES($1,$2,$3,$4,$5,'backfill')")
+            .bind(g.scope.tenant_id).bind(g.scope.binding_id).bind(r.lineage_id).bind(r.revision).bind(vec![theme])
+            .execute(&g.pool).await.unwrap();
+    }
+    g.retrieval.provider = Some(model);
+    (g, records)
+}
+
+fn start(task: &str) -> Recall {
+    Recall {
+        query: task.into(),
+        automatic: true,
+        query_source: Some("task_start".into()),
+        ..query()
+    }
+}
+
+#[tokio::test]
+async fn owner_rules_reach_a_task_start_by_theme_and_nothing_unranked() {
+    let model = Arc::new(Model {
+        rerank_fails: AtomicBool::new(false),
+    });
+    let (g, records) = global(model.clone()).await;
+    let task = "Fix the git worktree cleanup";
+
+    // Off until the owner turns it on: the reply carries no rules at all.
+    let off = g
+        .retrieval
+        .recall(&g.scope, &g.fence, start(task), true)
+        .await
+        .unwrap();
+    assert!(off.get("rules_brief").is_none(), "{off}");
+    sqlx::query(
+        "INSERT INTO memory_rule_settings(binding_id,enabled,max_bytes) VALUES($1,true,4000)",
+    )
+    .bind(g.scope.binding_id)
+    .execute(&g.pool)
+    .await
+    .unwrap();
+    // The reporting rule is merged into an accepted section: the standing
+    // brief carries it, so it is not delivered by theme.
+    sqlx::query("INSERT INTO memory_rule_sections(id,tenant_id,binding_id,name,state,members,accepted_members) VALUES($1,$2,$3,'Reporting','accepted',$4,$4)")
+        .bind(Uuid::new_v4()).bind(g.scope.tenant_id).bind(g.scope.binding_id)
+        .bind(json!([{"lineage_id":records[2].lineage_id,"revision":1}])).execute(&g.pool).await.unwrap();
+
+    let on = g
+        .retrieval
+        .recall(&g.scope, &g.fence, start(task), true)
+        .await
+        .unwrap();
+    let brief = &on["rules_brief"];
+    assert_eq!(brief["version"], rules::VERSION);
+    assert_eq!(brief["state"], "delivered", "{brief}");
+    assert_eq!(
+        brief["items"],
+        json!([{"id":"mem_rule_0","revision":1}]),
+        "{brief}"
+    );
+    let text = brief["text"].as_str().unwrap();
+    let recall_id = on["recall_id"].as_str().unwrap();
+    assert!(text.starts_with(&rules::header(Some(recall_id))), "{text}");
+    assert!(text.contains("Use one worktree per task") && text.contains("(mem_rule_0)"));
+    assert!(
+        !text.contains("memory_item_id="),
+        "one receipt in the header: {text}"
+    );
+    assert!(
+        text.contains("recall with theme"),
+        "the agent learns how to fetch other kinds: {text}"
+    );
+    assert!(
+        !text.contains("English") && !text.contains("browser"),
+        "{text}"
+    );
+    assert!(brief["bytes"].as_u64().unwrap() <= 4000);
+    assert!(brief["rerank"]["calls"].as_u64().unwrap() <= rules::MAX_RERANK_CALLS as u64);
+    // The delivered rule joined the lookup's receipt, so it can be marked.
+    let selection: Value =
+        sqlx::query_scalar("SELECT selection FROM memory_retrieval_receipts WHERE id=$1::uuid")
+            .bind(recall_id)
+            .fetch_one(&g.pool)
+            .await
+            .unwrap();
+    assert!(
+        selection
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "mem_rule_0"),
+        "{selection}"
+    );
+    // Theme vectors were kept, in the binding's space.
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM memory_rule_theme_vectors WHERE binding_id=$1")
+            .bind(g.scope.binding_id)
+            .fetch_one(&g.pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, 4);
+
+    // A task no rule applies to receives nothing.
+    let unrelated = g
+        .retrieval
+        .recall(
+            &g.scope,
+            &g.fence,
+            start("Write a poem about the sea"),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        unrelated["rules_brief"]["state"], "silent",
+        "{}",
+        unrelated["rules_brief"]
+    );
+    assert_eq!(unrelated["rules_brief"]["text"], "");
+
+    // EX-203: a failed reranker still delivers the closest rules of the
+    // task's themes, never more than FALLBACK_RULES, never unrelated ones.
+    model.rerank_fails.store(true, Ordering::SeqCst);
+    let failed = g
+        .retrieval
+        .recall(&g.scope, &g.fence, start("Rebase the git branch"), true)
+        .await
+        .unwrap();
+    let brief = &failed["rules_brief"];
+    assert_eq!(brief["fallback"], "closeness", "{brief}");
+    assert_eq!(brief["floor"], rules::FALLBACK_CLOSENESS, "{brief}");
+    let shown = brief["items"].as_array().unwrap();
+    assert!(shown.len() <= rules::FALLBACK_RULES, "{brief}");
+    assert!(
+        !brief["text"].as_str().unwrap_or("").contains("English"),
+        "{brief}"
+    );
+    model.rerank_fails.store(false, Ordering::SeqCst);
+
+    // An erased rule is never delivered.
+    sqlx::query("INSERT INTO memory_item_erasure_fences(tenant_id,binding_id,job_id,ledger_seq,lineage_id) VALUES($1,$2,$3,1,$4)")
+        .bind(g.scope.tenant_id).bind(g.scope.binding_id).bind(Uuid::new_v4()).bind(records[0].lineage_id)
+        .execute(&g.pool).await.unwrap();
+    let erased = g
+        .retrieval
+        .recall(&g.scope, &g.fence, start(task), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        erased["rules_brief"]["state"], "silent",
+        "{}",
+        erased["rules_brief"]
+    );
+}
+
+#[tokio::test]
+async fn an_agent_fetches_the_rules_of_a_theme_mid_task() {
+    let model = Arc::new(Model {
+        rerank_fails: AtomicBool::new(false),
+    });
+    let (g, _) = global(model).await;
+    let asked = |theme: &str| Recall {
+        query: "How should I run the checks?".into(),
+        theme: Some(theme.into()),
+        ..query()
+    };
+    let off = g
+        .retrieval
+        .recall(&g.scope, &g.fence, asked("Validation and CI gates"), false)
+        .await
+        .unwrap();
+    assert_eq!(off["empty_reason"], "owner_rules_off", "{off}");
+    sqlx::query(
+        "INSERT INTO memory_rule_settings(binding_id,enabled,max_bytes) VALUES($1,true,4000)",
+    )
+    .bind(g.scope.binding_id)
+    .execute(&g.pool)
+    .await
+    .unwrap();
+
+    let found = g
+        .retrieval
+        .recall(&g.scope, &g.fence, asked("Validation and CI gates"), false)
+        .await
+        .unwrap();
+    assert_eq!(found["memory_item_ids"], json!(["mem_rule_1"]), "{found}");
+    assert_eq!(found["rule_theme"], "Validation and CI gates");
+    assert!(
+        found["recall_id"].is_string(),
+        "delivered with its receipt, so it can be marked"
+    );
+    let listed = g
+        .retrieval
+        .recall(&g.scope, &g.fence, asked("?"), false)
+        .await
+        .unwrap();
+    assert_eq!(listed["items"], json!([]));
+    assert_eq!(
+        listed["rule_themes"],
+        json!([
+            "Git and worktrees",
+            "Validation and CI gates",
+            "Reporting to the owner"
+        ])
+    );
+    let unknown = g
+        .retrieval
+        .recall(&g.scope, &g.fence, asked("Cooking"), false)
+        .await
+        .unwrap();
+    assert_eq!(unknown["empty_reason"], "theme_unknown");
+    // A task start never takes a theme.
+    let mut hooked = asked("Validation and CI gates");
+    hooked.automatic = true;
+    assert!(g
+        .retrieval
+        .recall(&g.scope, &g.fence, hooked, true)
+        .await
+        .is_err());
+}

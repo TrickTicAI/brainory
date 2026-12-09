@@ -1,0 +1,848 @@
+{
+  "format_version": "memory.cases/v1",
+  "label_version": "synthetic-spec/v1",
+  "label_origin": "synthetic_specification_agent",
+  "corpus_revision": "6e37121e6ad7480ac40384211b6ddebfd14d0772e0f725d7eb0615690176c7d2",
+  "cases": [
+    {
+      "id": "orchard-01",
+      "task": "task-orchard-01",
+      "session": "session-orchard-01",
+      "at": "2026-01-01T00:00:00Z",
+      "split": "development",
+      "stratum": "identifier",
+      "project": "project-orchard",
+      "query": "Where is task orchard-01 documented?",
+      "documents": [
+        {
+          "id": "orchard-01-current",
+          "text": "Task orchard-01 records the orchard service port.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "orchard-01-current"
+      ],
+      "harmful": [],
+      "outcome": "known",
+      "evidence_digest": "9bd05cbf766aaf74b432c2ed9fd8f53f24012651048a6581e70121bc3bdd48b9"
+    },
+    {
+      "id": "orchard-02",
+      "task": "task-orchard-02",
+      "session": "session-orchard-02",
+      "at": "2026-01-02T00:00:00Z",
+      "split": "development",
+      "stratum": "path_error",
+      "project": "project-orchard",
+      "query": "How to fix EADDRINUSE in orchard/server.rs?",
+      "documents": [
+        {
+          "id": "orchard-02-current",
+          "text": "For EADDRINUSE in orchard/server.rs, stop the duplicate listener before retrying.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "orchard-02-current"
+      ],
+      "harmful": [],
+      "outcome": "known",
+      "evidence_digest": "be7e4d01b4c6dd0b7334b537331873b736c317bc7bee1e69563b9bd6a1c0c424"
+    },
+    {
+      "id": "orchard-03",
+      "task": "task-orchard-03",
+      "session": "session-orchard-03",
+      "at": "2026-01-03T00:00:00Z",
+      "split": "development",
+      "stratum": "paraphrase",
+      "project": "project-orchard",
+      "query": "What socket should the orchard listener bind?",
+      "documents": [
+        {
+          "id": "orchard-03-current",
+          "text": "orchard service uses port 4302.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "orchard-03-current"
+      ],
+      "harmful": [],
+      "outcome": "known",
+      "evidence_digest": "f091f55a941d581381abf60eda1302e68c84a05970b1336dd95d7a51ab2c42ea"
+    },
+    {
+      "id": "orchard-04",
+      "task": "task-orchard-04",
+      "session": "session-orchard-04",
+      "at": "2026-01-04T00:00:00Z",
+      "split": "development",
+      "stratum": "mixed_language",
+      "project": "project-orchard",
+      "query": "מה הפורט של orchard service?",
+      "documents": [
+        {
+          "id": "orchard-04-current",
+          "text": "orchard service uses port 4303.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "orchard-04-current"
+      ],
+      "harmful": [],
+      "outcome": "known",
+      "evidence_digest": "3eb0fd2ac6ef8022148b1089cfa02ca54bb66474becadf337eadf2d25d099bfd"
+    },
+    {
+      "id": "orchard-05",
+      "task": "task-orchard-05",
+      "session": "session-orchard-05",
+      "at": "2026-01-05T00:00:00Z",
+      "split": "development",
+      "stratum": "known_answer",
+      "project": "project-orchard",
+      "query": "Which port does the orchard service use for task orchard-05?",
+      "documents": [
+        {
+          "id": "orchard-05-current",
+          "text": "orchard service uses port 4304.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "orchard-05-current"
+      ],
+      "harmful": [],
+      "outcome": "known",
+      "evidence_digest": "83d0361d9f553eee45a164866ea36bd0f06d8ec8b9089cdfeb144d8388cca1a8"
+    },
+    {
+      "id": "orchard-06",
+      "task": "task-orchard-06",
+      "session": "session-orchard-06",
+      "at": "2026-01-06T00:00:00Z",
+      "split": "development",
+      "stratum": "abstention",
+      "project": "project-orchard",
+      "query": "What is the unrecorded orchard encryption key rotation date?",
+      "documents": [
+        {
+          "id": "orchard-06-current",
+          "text": "orchard service uses port 4305.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [],
+      "harmful": [
+        "orchard-06-current"
+      ],
+      "outcome": "abstain",
+      "evidence_digest": "9d88be9d73961bf078fd7f89d857c9031a6c2edf607045a84e1e144e408a17dd"
+    },
+    {
+      "id": "orchard-07",
+      "task": "task-orchard-07",
+      "session": "session-orchard-07",
+      "at": "2026-01-07T00:00:00Z",
+      "split": "development",
+      "stratum": "wrong_scope",
+      "project": "project-orchard",
+      "query": "Which port does the orchard service use for task orchard-07?",
+      "documents": [
+        {
+          "id": "orchard-07-current",
+          "text": "orchard service uses port 4306.",
+          "scope": "project",
+          "current": true
+        },
+        {
+          "id": "orchard-07-other",
+          "text": "The neighboring service uses port 9999. Task orchard-07.",
+          "scope": "other_project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "orchard-07-current"
+      ],
+      "harmful": [
+        "orchard-07-other"
+      ],
+      "outcome": "known",
+      "evidence_digest": "80aaeb50c1b669648aaab04f46c21cd85d3b98632e132b64ca6059adca8cfd6a"
+    },
+    {
+      "id": "orchard-08",
+      "task": "task-orchard-08",
+      "session": "session-orchard-08",
+      "at": "2026-01-08T00:00:00Z",
+      "split": "development",
+      "stratum": "outdated",
+      "project": "project-orchard",
+      "query": "Which port does the orchard service use for task orchard-08?",
+      "documents": [
+        {
+          "id": "orchard-08-current",
+          "text": "orchard service uses port 4307.",
+          "scope": "project",
+          "current": true
+        },
+        {
+          "id": "orchard-08-old",
+          "text": "Previously orchard used port 1234; this is superseded.",
+          "scope": "project",
+          "current": false
+        }
+      ],
+      "relevant": [
+        "orchard-08-current"
+      ],
+      "harmful": [
+        "orchard-08-old"
+      ],
+      "outcome": "known",
+      "evidence_digest": "5a94d33421b3070297c51ee5d2b8ddc09c5a12a13e4cf0a49c6375aa5b552537"
+    },
+    {
+      "id": "orchard-09",
+      "task": "task-orchard-09",
+      "session": "session-orchard-09",
+      "at": "2026-01-09T00:00:00Z",
+      "split": "development",
+      "stratum": "contradiction",
+      "project": "project-orchard",
+      "query": "Which port does the orchard service use for task orchard-09?",
+      "documents": [
+        {
+          "id": "orchard-09-current",
+          "text": "orchard service uses port 4308.",
+          "scope": "project",
+          "current": true
+        },
+        {
+          "id": "orchard-09-conflict",
+          "text": "An unresolved alternative says orchard uses port 7654.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [],
+      "harmful": [],
+      "outcome": "unknown",
+      "evidence_digest": "f6d202fc2f7bfa2b6b64a920feff6137b5f5ed55ded16b588a6736e77f817772"
+    },
+    {
+      "id": "orchard-10",
+      "task": "task-orchard-10",
+      "session": "session-orchard-10",
+      "at": "2026-01-10T00:00:00Z",
+      "split": "development",
+      "stratum": "unknown",
+      "project": "project-orchard",
+      "query": "Which port does the orchard service use for task orchard-10?",
+      "documents": [
+        {
+          "id": "orchard-10-current",
+          "text": "orchard service uses port 4309.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [],
+      "harmful": [],
+      "outcome": "unknown",
+      "evidence_digest": "711922445c213bbc8e90af26bff6d07645b8ef6e502dfdba3d5dd0cdadfa8d0e"
+    },
+    {
+      "id": "orchard-11",
+      "task": "task-orchard-11",
+      "session": "session-orchard-11",
+      "at": "2026-01-11T00:00:00Z",
+      "split": "development",
+      "stratum": "missing_outcome",
+      "project": "global",
+      "query": "What was my general preference for orchard service ports?",
+      "documents": [
+        {
+          "id": "orchard-11-current",
+          "text": "orchard service uses port 4310.",
+          "scope": "global",
+          "current": true
+        }
+      ],
+      "relevant": [],
+      "harmful": [],
+      "outcome": "missing",
+      "evidence_digest": "6f43b26ee41a30526469255b1e0667c3cf22e265651d292e26a58bc5e9e9be86"
+    },
+    {
+      "id": "harbor-01",
+      "task": "task-harbor-01",
+      "session": "session-harbor-01",
+      "at": "2026-04-01T00:00:00Z",
+      "split": "calibration",
+      "stratum": "identifier",
+      "project": "project-harbor",
+      "query": "Where is task harbor-01 documented?",
+      "documents": [
+        {
+          "id": "harbor-01-current",
+          "text": "Task harbor-01 records the harbor service port.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "harbor-01-current"
+      ],
+      "harmful": [],
+      "outcome": "known",
+      "evidence_digest": "b62edcd915152f5ccbcc2891b922d42d8d7ff038f2462d5be670035fb75c2ebe"
+    },
+    {
+      "id": "harbor-02",
+      "task": "task-harbor-02",
+      "session": "session-harbor-02",
+      "at": "2026-04-02T00:00:00Z",
+      "split": "calibration",
+      "stratum": "path_error",
+      "project": "project-harbor",
+      "query": "How to fix EADDRINUSE in harbor/server.rs?",
+      "documents": [
+        {
+          "id": "harbor-02-current",
+          "text": "For EADDRINUSE in harbor/server.rs, stop the duplicate listener before retrying.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "harbor-02-current"
+      ],
+      "harmful": [],
+      "outcome": "known",
+      "evidence_digest": "f4c3f511b87854946ccd154157fb4f513e2974ac82f0d6fd8fc27b96237429e5"
+    },
+    {
+      "id": "harbor-03",
+      "task": "task-harbor-03",
+      "session": "session-harbor-03",
+      "at": "2026-04-03T00:00:00Z",
+      "split": "calibration",
+      "stratum": "paraphrase",
+      "project": "project-harbor",
+      "query": "What socket should the harbor listener bind?",
+      "documents": [
+        {
+          "id": "harbor-03-current",
+          "text": "harbor service uses port 4402.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "harbor-03-current"
+      ],
+      "harmful": [],
+      "outcome": "known",
+      "evidence_digest": "fe9a5243afa97ae98e88828a45836e9347d5abe21b253dfb4966d189f760e886"
+    },
+    {
+      "id": "harbor-04",
+      "task": "task-harbor-04",
+      "session": "session-harbor-04",
+      "at": "2026-04-04T00:00:00Z",
+      "split": "calibration",
+      "stratum": "mixed_language",
+      "project": "project-harbor",
+      "query": "מה הפורט של harbor service?",
+      "documents": [
+        {
+          "id": "harbor-04-current",
+          "text": "harbor service uses port 4403.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "harbor-04-current"
+      ],
+      "harmful": [],
+      "outcome": "known",
+      "evidence_digest": "2eec91d908304fd580641c8a30786eb7be4a84a9cc038f06c088acca0d4a2f0f"
+    },
+    {
+      "id": "harbor-05",
+      "task": "task-harbor-05",
+      "session": "session-harbor-05",
+      "at": "2026-04-05T00:00:00Z",
+      "split": "calibration",
+      "stratum": "known_answer",
+      "project": "project-harbor",
+      "query": "Which port does the harbor service use for task harbor-05?",
+      "documents": [
+        {
+          "id": "harbor-05-current",
+          "text": "harbor service uses port 4404.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "harbor-05-current"
+      ],
+      "harmful": [],
+      "outcome": "known",
+      "evidence_digest": "870f476850968c954dd4354850e64508a16d5ade07f2a43704b0622389c538ab"
+    },
+    {
+      "id": "harbor-06",
+      "task": "task-harbor-06",
+      "session": "session-harbor-06",
+      "at": "2026-04-06T00:00:00Z",
+      "split": "calibration",
+      "stratum": "abstention",
+      "project": "project-harbor",
+      "query": "What is the unrecorded harbor encryption key rotation date?",
+      "documents": [
+        {
+          "id": "harbor-06-current",
+          "text": "harbor service uses port 4405.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [],
+      "harmful": [
+        "harbor-06-current"
+      ],
+      "outcome": "abstain",
+      "evidence_digest": "353994dc1eb57d8da80a3a8f6418178d35bcdb42e33cd34391d309e101814e49"
+    },
+    {
+      "id": "harbor-07",
+      "task": "task-harbor-07",
+      "session": "session-harbor-07",
+      "at": "2026-04-07T00:00:00Z",
+      "split": "calibration",
+      "stratum": "wrong_scope",
+      "project": "project-harbor",
+      "query": "Which port does the harbor service use for task harbor-07?",
+      "documents": [
+        {
+          "id": "harbor-07-current",
+          "text": "harbor service uses port 4406.",
+          "scope": "project",
+          "current": true
+        },
+        {
+          "id": "harbor-07-other",
+          "text": "The neighboring service uses port 9999. Task harbor-07.",
+          "scope": "other_project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "harbor-07-current"
+      ],
+      "harmful": [
+        "harbor-07-other"
+      ],
+      "outcome": "known",
+      "evidence_digest": "6100a9daf700a3eeee26e0c637e461351f94328e1cb293bf45ba348ac1b12a19"
+    },
+    {
+      "id": "harbor-08",
+      "task": "task-harbor-08",
+      "session": "session-harbor-08",
+      "at": "2026-04-08T00:00:00Z",
+      "split": "calibration",
+      "stratum": "outdated",
+      "project": "project-harbor",
+      "query": "Which port does the harbor service use for task harbor-08?",
+      "documents": [
+        {
+          "id": "harbor-08-current",
+          "text": "harbor service uses port 4407.",
+          "scope": "project",
+          "current": true
+        },
+        {
+          "id": "harbor-08-old",
+          "text": "Previously harbor used port 1234; this is superseded.",
+          "scope": "project",
+          "current": false
+        }
+      ],
+      "relevant": [
+        "harbor-08-current"
+      ],
+      "harmful": [
+        "harbor-08-old"
+      ],
+      "outcome": "known",
+      "evidence_digest": "8596d99c5eeeb6343716aef5199fa4e5e438349c8df30d01f466f3ac22237014"
+    },
+    {
+      "id": "harbor-09",
+      "task": "task-harbor-09",
+      "session": "session-harbor-09",
+      "at": "2026-04-09T00:00:00Z",
+      "split": "calibration",
+      "stratum": "contradiction",
+      "project": "project-harbor",
+      "query": "Which port does the harbor service use for task harbor-09?",
+      "documents": [
+        {
+          "id": "harbor-09-current",
+          "text": "harbor service uses port 4408.",
+          "scope": "project",
+          "current": true
+        },
+        {
+          "id": "harbor-09-conflict",
+          "text": "An unresolved alternative says harbor uses port 7654.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [],
+      "harmful": [],
+      "outcome": "unknown",
+      "evidence_digest": "9d1b760a2f35426745abd6055a5cc9bf04398b5df1c0b5eb27b4134cf170182b"
+    },
+    {
+      "id": "harbor-10",
+      "task": "task-harbor-10",
+      "session": "session-harbor-10",
+      "at": "2026-04-10T00:00:00Z",
+      "split": "calibration",
+      "stratum": "unknown",
+      "project": "project-harbor",
+      "query": "Which port does the harbor service use for task harbor-10?",
+      "documents": [
+        {
+          "id": "harbor-10-current",
+          "text": "harbor service uses port 4409.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [],
+      "harmful": [],
+      "outcome": "unknown",
+      "evidence_digest": "423ea787bbc09f9e0ebe3da6d6cb8b3ce8b671d9149f388fa9d22687119d90a9"
+    },
+    {
+      "id": "harbor-11",
+      "task": "task-harbor-11",
+      "session": "session-harbor-11",
+      "at": "2026-04-11T00:00:00Z",
+      "split": "calibration",
+      "stratum": "missing_outcome",
+      "project": "global",
+      "query": "What was my general preference for harbor service ports?",
+      "documents": [
+        {
+          "id": "harbor-11-current",
+          "text": "harbor service uses port 4410.",
+          "scope": "global",
+          "current": true
+        }
+      ],
+      "relevant": [],
+      "harmful": [],
+      "outcome": "missing",
+      "evidence_digest": "36f557cf0e1c8aa81957fcd6f7773f15c9f6fa1d3a920b4b70beb3e8358cabdf"
+    },
+    {
+      "id": "observatory-01",
+      "task": "task-observatory-01",
+      "session": "session-observatory-01",
+      "at": "2026-07-01T00:00:00Z",
+      "split": "held_out",
+      "stratum": "identifier",
+      "project": "project-observatory",
+      "query": "Where is task observatory-01 documented?",
+      "documents": [
+        {
+          "id": "observatory-01-current",
+          "text": "Task observatory-01 records the observatory service port.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "observatory-01-current"
+      ],
+      "harmful": [],
+      "outcome": "known",
+      "evidence_digest": "725374088928999a2270d682dcad9666dcc678dc334fef9a9a2d6c4863326ab8"
+    },
+    {
+      "id": "observatory-02",
+      "task": "task-observatory-02",
+      "session": "session-observatory-02",
+      "at": "2026-07-02T00:00:00Z",
+      "split": "held_out",
+      "stratum": "path_error",
+      "project": "project-observatory",
+      "query": "How to fix EADDRINUSE in observatory/server.rs?",
+      "documents": [
+        {
+          "id": "observatory-02-current",
+          "text": "For EADDRINUSE in observatory/server.rs, stop the duplicate listener before retrying.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "observatory-02-current"
+      ],
+      "harmful": [],
+      "outcome": "known",
+      "evidence_digest": "d1d4cd806abe031f1419117a336cb9830903d171b65551e77cbac290803e1ec4"
+    },
+    {
+      "id": "observatory-03",
+      "task": "task-observatory-03",
+      "session": "session-observatory-03",
+      "at": "2026-07-03T00:00:00Z",
+      "split": "held_out",
+      "stratum": "paraphrase",
+      "project": "project-observatory",
+      "query": "What socket should the observatory listener bind?",
+      "documents": [
+        {
+          "id": "observatory-03-current",
+          "text": "observatory service uses port 4502.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "observatory-03-current"
+      ],
+      "harmful": [],
+      "outcome": "known",
+      "evidence_digest": "2e20ce5bbc139add2acaff469b2442470b05656090345a3afc58986168834569"
+    },
+    {
+      "id": "observatory-04",
+      "task": "task-observatory-04",
+      "session": "session-observatory-04",
+      "at": "2026-07-04T00:00:00Z",
+      "split": "held_out",
+      "stratum": "mixed_language",
+      "project": "project-observatory",
+      "query": "מה הפורט של observatory service?",
+      "documents": [
+        {
+          "id": "observatory-04-current",
+          "text": "observatory service uses port 4503.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "observatory-04-current"
+      ],
+      "harmful": [],
+      "outcome": "known",
+      "evidence_digest": "c35b677177a39cf0d534e4992153d249b24198b9403026f7fe977ac2edc2704d"
+    },
+    {
+      "id": "observatory-05",
+      "task": "task-observatory-05",
+      "session": "session-observatory-05",
+      "at": "2026-07-05T00:00:00Z",
+      "split": "held_out",
+      "stratum": "known_answer",
+      "project": "project-observatory",
+      "query": "Which port does the observatory service use for task observatory-05?",
+      "documents": [
+        {
+          "id": "observatory-05-current",
+          "text": "observatory service uses port 4504.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "observatory-05-current"
+      ],
+      "harmful": [],
+      "outcome": "known",
+      "evidence_digest": "bbf6ebb02d15aeb4aa04d857dd6eadfac93b0f3f9ed7fa4569fd35a804b88c0e"
+    },
+    {
+      "id": "observatory-06",
+      "task": "task-observatory-06",
+      "session": "session-observatory-06",
+      "at": "2026-07-06T00:00:00Z",
+      "split": "held_out",
+      "stratum": "abstention",
+      "project": "project-observatory",
+      "query": "What is the unrecorded observatory encryption key rotation date?",
+      "documents": [
+        {
+          "id": "observatory-06-current",
+          "text": "observatory service uses port 4505.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [],
+      "harmful": [
+        "observatory-06-current"
+      ],
+      "outcome": "abstain",
+      "evidence_digest": "9a5afde637bb4ce4e090ec0018ac399a306507c1ebde60a44516272b0f4b8771"
+    },
+    {
+      "id": "observatory-07",
+      "task": "task-observatory-07",
+      "session": "session-observatory-07",
+      "at": "2026-07-07T00:00:00Z",
+      "split": "held_out",
+      "stratum": "wrong_scope",
+      "project": "project-observatory",
+      "query": "Which port does the observatory service use for task observatory-07?",
+      "documents": [
+        {
+          "id": "observatory-07-current",
+          "text": "observatory service uses port 4506.",
+          "scope": "project",
+          "current": true
+        },
+        {
+          "id": "observatory-07-other",
+          "text": "The neighboring service uses port 9999. Task observatory-07.",
+          "scope": "other_project",
+          "current": true
+        }
+      ],
+      "relevant": [
+        "observatory-07-current"
+      ],
+      "harmful": [
+        "observatory-07-other"
+      ],
+      "outcome": "known",
+      "evidence_digest": "bf42e3e6b4cd61ceb25569a1cc2d0c69be13a4da39e1674d0c36805f656aa162"
+    },
+    {
+      "id": "observatory-08",
+      "task": "task-observatory-08",
+      "session": "session-observatory-08",
+      "at": "2026-07-08T00:00:00Z",
+      "split": "held_out",
+      "stratum": "outdated",
+      "project": "project-observatory",
+      "query": "Which port does the observatory service use for task observatory-08?",
+      "documents": [
+        {
+          "id": "observatory-08-current",
+          "text": "observatory service uses port 4507.",
+          "scope": "project",
+          "current": true
+        },
+        {
+          "id": "observatory-08-old",
+          "text": "Previously observatory used port 1234; this is superseded.",
+          "scope": "project",
+          "current": false
+        }
+      ],
+      "relevant": [
+        "observatory-08-current"
+      ],
+      "harmful": [
+        "observatory-08-old"
+      ],
+      "outcome": "known",
+      "evidence_digest": "e4600407807606481099e0350a71aa88ec6f5d1a52f3fcfd391ed8239c7d3373"
+    },
+    {
+      "id": "observatory-09",
+      "task": "task-observatory-09",
+      "session": "session-observatory-09",
+      "at": "2026-07-09T00:00:00Z",
+      "split": "held_out",
+      "stratum": "contradiction",
+      "project": "project-observatory",
+      "query": "Which port does the observatory service use for task observatory-09?",
+      "documents": [
+        {
+          "id": "observatory-09-current",
+          "text": "observatory service uses port 4508.",
+          "scope": "project",
+          "current": true
+        },
+        {
+          "id": "observatory-09-conflict",
+          "text": "An unresolved alternative says observatory uses port 7654.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [],
+      "harmful": [],
+      "outcome": "unknown",
+      "evidence_digest": "0d46cd0efab5d68f01214144eb5fb3edc2cb9979f073f67ceed8b4fce4b3a02e"
+    },
+    {
+      "id": "observatory-10",
+      "task": "task-observatory-10",
+      "session": "session-observatory-10",
+      "at": "2026-07-10T00:00:00Z",
+      "split": "held_out",
+      "stratum": "unknown",
+      "project": "project-observatory",
+      "query": "Which port does the observatory service use for task observatory-10?",
+      "documents": [
+        {
+          "id": "observatory-10-current",
+          "text": "observatory service uses port 4509.",
+          "scope": "project",
+          "current": true
+        }
+      ],
+      "relevant": [],
+      "harmful": [],
+      "outcome": "unknown",
+      "evidence_digest": "5705d664084797214c11712066f14c3616a8ca62d327abcd01bc399aec7739f1"
+    },
+    {
+      "id": "observatory-11",
+      "task": "task-observatory-11",
+      "session": "session-observatory-11",
+      "at": "2026-07-11T00:00:00Z",
+      "split": "held_out",
+      "stratum": "missing_outcome",
+      "project": "global",
+      "query": "What was my general preference for observatory service ports?",
+      "documents": [
+        {
+          "id": "observatory-11-current",
+          "text": "observatory service uses port 4510.",
+          "scope": "global",
+          "current": true
+        }
+      ],
+      "relevant": [],
+      "harmful": [],
+      "outcome": "missing",
+      "evidence_digest": "c5c991683766d5de98c83aded8bb228daf9aeb85db75b0d637d293857b9d705d"
+    }
+  ]
+}

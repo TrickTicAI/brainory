@@ -1,0 +1,13 @@
+{
+  "budgets_microusd": {"ex-246": 3000000},
+  "repositories": [
+    {"project": "tricktic-memory", "owner": "TrickTicAI"},
+    {"project": "example-project", "owner": "trickticai", "aliases": ["ade"]},
+    {"project": "tricktic-crm", "owner": "TrickTicAI", "checkout": "crm", "aliases": ["crm"]},
+    {"project": "tricktic-studio", "owner": "TrickTicAI", "checkout": "clips", "aliases": ["studio"]},
+    {"project": "tricktic-games", "owner": "TrickTicAI", "checkout": "games", "aliases": ["games"], "embedding_group": "ex-246"},
+    {"project": "tricktic-courses", "owner": "TrickTicAI", "checkout": "courses", "aliases": ["courses"], "embedding_group": "ex-246"},
+    {"project": "client-site", "owner": "TrickTicAI", "embedding_group": "ex-246"},
+    {"project": "landing-page-foundation-", "owner": "trickticai", "checkout": "landing-page-foundation", "embedding_group": "ex-246"}
+  ]
+}

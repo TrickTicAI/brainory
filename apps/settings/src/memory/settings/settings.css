@@ -1,0 +1,93 @@
+.memory-operations {
+  max-width: 960px;
+  min-width: 0;
+}
+.memory-operations fieldset {
+  border: 1px solid var(--border);
+  margin: 12px 0;
+  padding: 12px;
+  display: grid;
+  gap: 12px;
+}
+.memory-operations label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.memory-operations label:has(textarea) {
+  display: grid;
+}
+.memory-operations input:not([type='checkbox']),
+.memory-operations select,
+.memory-operations textarea {
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.memory-operations textarea {
+  width: 100%;
+}
+.memory-operations dd,
+.memory-operations p {
+  overflow-wrap: anywhere;
+}
+.memory-operation {
+  border: 1px solid var(--border);
+  padding: 12px;
+  margin: 12px 0;
+}
+.memory-operations button {
+  min-height: 36px;
+}
+@media (max-width: 600px) {
+  .memory-operations button,
+  .memory-operations select,
+  .memory-operations input {
+    min-height: 44px;
+  }
+  .memory-operations label {
+    align-items: start;
+  }
+  .memory-operations input:not([type='checkbox']),
+  .memory-operations select {
+    width: 100%;
+  }
+}
+.memory-window .memory-operations fieldset {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.memory-window .memory-operations label {
+  align-items: stretch;
+  flex-direction: column;
+  margin: 4px 0;
+}
+.memory-window .memory-operations label:has(input[type='checkbox']) {
+  flex-direction: row;
+  align-items: center;
+  grid-column: 1 / -1;
+}
+.memory-window .memory-operations fieldset > p,
+.memory-window .memory-operations label:has(textarea) {
+  grid-column: 1 / -1;
+}
+@media (max-width: 600px) {
+  .memory-window .memory-operations fieldset {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.memory-model-surfaces {
+  list-style: none;
+  margin: 12px 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.memory-model-surfaces li {
+  border: 1px solid var(--border);
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
+}
+.memory-model-surfaces p {
+  margin: 4px 0 0;
+}

@@ -1,0 +1,35 @@
+{
+  "finished": false,
+  "database": {
+    "state": "ready",
+    "applied": 61,
+    "total": 61
+  },
+  "address": {
+    "state": "waiting",
+    "mode": "certificate",
+    "site_origin": "https://memory.example.com:8443",
+    "agent_origin": "https://memory.example.com:8444",
+    "site_port": 8443,
+    "agent_port": 8444,
+    "certificate": {
+      "expires_at": 1799712000,
+      "days_left": 90,
+      "expires_soon": false
+    },
+    "problem": null,
+    "here": false,
+    "default_site_port": 8443,
+    "default_agent_port": 8444
+  },
+  "agent": {
+    "state": "connected",
+    "agents": [
+      "claude",
+      "codex"
+    ],
+    "failed": [],
+    "code_expires_at": null,
+    "remote": true
+  }
+}

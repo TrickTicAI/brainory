@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"current-1","method":"tools/call","params":{"name":"recall","arguments":{"query":"synthetic","scope":{"type":"project","id":"fixture-project"},"budget":{"max_items":8,"max_tokens":2000},"include_content":true}}}

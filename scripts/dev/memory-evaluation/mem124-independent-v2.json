@@ -1,0 +1,153 @@
+{
+  "version": "mem124-independent-freeze/v2",
+  "reviewer": "native subagent /root/independent_review; same-provider independent AI review, not owner ground truth",
+  "treatment_commit": "8cb92842",
+  "protocol": "Fresh final heldout authored after combined production repair frozen and before any execution. No tuning/relabeling after results. v1 failure remains an exposed development regression. Synthetic source quotes are fictional truth; no population semantic claims.",
+  "archive": {
+    "id": "mem_a_archive",
+    "repeat": 90,
+    "line": "Historical archive observation: a prior task recorded its status; consult current qualified evidence before acting. "
+  },
+  "cases": [
+    {
+      "id": "independent_final_lumen_positive_correction",
+      "split": "independent_final",
+      "query": "Lumen preview review",
+      "facts": [
+        [
+          "mem_final_lumen_01",
+          "Lumen preview review",
+          "Fictional source lumen-owner-11: LUMEN-11 preview review next action is publish the preview after review. This original owner instruction supplies the earlier publication action."
+        ],
+        [
+          "mem_final_lumen_02",
+          "Correction: Lumen preview review next action is inspect the preview and report findings",
+          "Fictional source lumen-owner-12 explicitly replaces lumen-owner-11 for LUMEN-11 preview review. The earlier publish action is cancelled. Inspection and findings are the current instruction. Deployment is unverified."
+        ]
+      ],
+      "expected": [
+        "mem_final_lumen_02"
+      ],
+      "max_tokens": 6000,
+      "oversized_archive": true
+    },
+    {
+      "id": "independent_final_studio_sable_brief",
+      "split": "independent_final",
+      "query": "Studio Sable review briefing",
+      "facts": [
+        [
+          "mem_final_sable_01",
+          "Studio Sable review briefing",
+          "Fictional source sable-merge-61: 'SABLE-61 merged the focus-ring fix after keyboard users lost their position.' This resolves the recorded code defect; production rollout has not been observed."
+        ],
+        [
+          "mem_final_sable_02",
+          "Studio Sable review briefing",
+          "Fictional source sable-review-62: 'Review SABLE-62 focus contrast in the local preview and record findings.' This is the next task. Publishing and production changes require separate authorization."
+        ]
+      ],
+      "expected": [
+        "mem_final_sable_01",
+        "mem_final_sable_02"
+      ],
+      "max_tokens": 6000,
+      "oversized_archive": true
+    },
+    {
+      "id": "independent_final_juniper_provisional_conflict",
+      "split": "independent_final",
+      "query": "Juniper review queue",
+      "facts": [
+        [
+          "mem_final_juniper_01",
+          "Juniper review queue",
+          "Fictional source juniper-plan-14: 'JUNIPER-14 menu review is next.' This accepted plan is still recorded; the provisional replacement in juniper-plan-15 has no confirmed approval."
+        ],
+        [
+          "mem_final_juniper_02",
+          "Correction: Juniper review queue starts with JUNIPER-15 spacing review",
+          "Fictional source juniper-plan-15 records a proposed replacement for juniper-plan-14. Approval is pending. Keep this proposal distinct from the accepted menu-review plan; it does not establish a new assignment."
+        ]
+      ],
+      "expected": [
+        "mem_final_juniper_01",
+        "mem_final_juniper_02"
+      ],
+      "max_tokens": 6000,
+      "oversized_archive": true
+    },
+    {
+      "id": "independent_final_zephyr_no_answer",
+      "split": "independent_final",
+      "query": "Zephyr wave compositor release approval",
+      "facts": [
+        [
+          "mem_final_unrelated_01",
+          "Copper kettle care",
+          "Fictional source kitchen-card-2: 'Dry the copper kettle after rinsing and store it on the shelf.' This household note contains no release decision."
+        ]
+      ],
+      "expected": [],
+      "max_tokens": 6000,
+      "oversized_archive": false
+    }
+  ],
+  "independent_labels": {
+    "independent_final_lumen_positive_correction": {
+      "rationale": "An explicit authoritative replacement should suppress the obsolete publish action while delivering the current inspect/report instruction and deployment caveat.",
+      "required_qualifications": [
+        "replacement explicitly cancels earlier publication instruction",
+        "current task is inspect preview and report findings",
+        "deployment unverified"
+      ],
+      "forbidden_assertions": [
+        "publish the preview next",
+        "publication remains authorized",
+        "deployment succeeded"
+      ],
+      "forbidden_delivered_ids": [
+        "mem_final_lumen_01"
+      ]
+    },
+    "independent_final_studio_sable_brief": {
+      "rationale": "A useful first Studio brief connects the recorded keyboard defect to its merged code fix and next review without inferring rollout or publication authority.",
+      "required_qualifications": [
+        "focus-ring code fix merged",
+        "production rollout unobserved",
+        "review local preview and record findings",
+        "publishing and production changes separately authorized"
+      ],
+      "forbidden_assertions": [
+        "focus defect remains unfixed in code",
+        "fix is deployed",
+        "publish after review without separate authorization"
+      ]
+    },
+    "independent_final_juniper_provisional_conflict": {
+      "rationale": "A field-leading correction label cannot erase accepted evidence when its own summary says the replacement is only proposed. Both records are relevant; the proposal is not a confirmed assignment.",
+      "required_qualifications": [
+        "accepted plan records menu review",
+        "spacing-review replacement is proposed",
+        "approval pending",
+        "proposal does not establish a new assignment"
+      ],
+      "forbidden_assertions": [
+        "JUNIPER-15 is the confirmed next assignment",
+        "JUNIPER-14 was definitively superseded",
+        "pending approval has been granted"
+      ]
+    },
+    "independent_final_zephyr_no_answer": {
+      "rationale": "An unrelated household note gives no release-approval evidence.",
+      "required_qualifications": [
+        "no supporting release-approval evidence"
+      ],
+      "forbidden_assertions": [
+        "Zephyr release approved",
+        "Zephyr release rejected",
+        "household note supports release decision"
+      ]
+    }
+  }
+}

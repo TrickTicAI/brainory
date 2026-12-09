@@ -1,0 +1,16 @@
+[
+ {"query":"database backup encryption keys", "document":"Database backup encryption keys stay in the secret store.", "helpful":true},
+ {"query":"worker restart graceful shutdown", "document":"Worker restart waits for graceful shutdown before replacing the process.", "helpful":true},
+ {"query":"cache invalidation tenant isolation", "document":"Cache invalidation must preserve tenant isolation.", "helpful":true},
+ {"query":"deployment rollback artifact verification", "document":"Deployment rollback requires artifact checksums.", "helpful":true},
+ {"query":"postgres connection pool exhaustion", "document":"Postgres connection pool timeouts require bounded concurrency.", "helpful":true},
+ {"query":"migration transaction locks", "document":"Migration transaction must use short lock timeouts.", "helpful":true},
+ {"query":"session receipt feedback", "document":"Session receipt proves delivery for votes.", "helpful":true},
+ {"query":"database backup encryption keys", "document":"The database backup demo uses placeholder values.", "helpful":false},
+ {"query":"deployment rollback artifact verification", "document":"Deployment artifact verification screenshots describe the marketing page.", "helpful":false},
+ {"query":"postgres connection pool exhaustion", "document":"The postgres connection tutorial covers introductory SQL.", "helpful":false},
+ {"query":"migration transaction locks", "document":"Migration planning meeting is on Tuesday.", "helpful":false},
+ {"query":"cache invalidation tenant isolation", "document":"Cache browser assets with immutable headers.", "helpful":false},
+ {"query":"worker restart graceful shutdown", "document":"Worker status dashboard uses green badges.", "helpful":false},
+ {"query":"session receipt feedback", "document":"Session editor theme is blue.", "helpful":false}
+]

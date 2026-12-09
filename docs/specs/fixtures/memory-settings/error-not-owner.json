@@ -1,0 +1,5 @@
+{
+  "code": "policy_denied",
+  "message": "Current memory policy does not allow this operation.",
+  "request_id": "0b6f2a54-7c1d-4e0a-8f39-2d5c9e7a1b40"
+}

@@ -1,0 +1,121 @@
+//! Speculative, local-only repository reading during an ordinary task start.
+//! Recheck source controls before publishing. Slow or unavailable reads are optional.
+use super::*;
+
+impl Retrieval {
+    pub(in crate::memory::retrieval) async fn task_passages(
+        &self,
+        scope: &Scope,
+        fence: &Fence,
+        q: &Recall,
+        hook: bool,
+        purpose: Purpose,
+    ) -> Option<Vec<Value>> {
+        if automatic::trigger(q, hook) != Some("task_boundary") {
+            return None;
+        }
+        let path = location(scope, fence, q, hook, purpose)?;
+        let task = super::super::focus::task_text(&q.query);
+        let mut query = q.clone();
+        query.query = task.to_owned();
+        query.automatic = true;
+        let current = q
+            .query
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix("Repository: "));
+        // Global automatic recall is only for explicitly named, other projects.
+        // An implicit task stays inside the authenticated project leg.
+        if scope.scope_type == "global_user" {
+            let (named, _) = named_repos(task);
+            if named.iter().all(|r| Some(*r) == current) {
+                return None;
+            }
+        }
+        let mut access = self.gate(scope, fence).await.ok()?;
+        let mut allowed = permitted_repos(&mut access, scope).await.ok()?;
+        access.commit().await.ok()?;
+        if scope.scope_type == "global_user" {
+            allowed.retain(|r| Some(r.as_str()) != current);
+        }
+        let hits = read_library(&path, scope, &query, None, &allowed)
+            .await
+            .ok()??;
+        let mut files = std::collections::HashSet::new();
+        let mut passages = Vec::new();
+        for hit in hits {
+            let (repo, path, section, body, url) = (
+                hit["repo"].as_str()?,
+                hit["path"].as_str()?,
+                hit["section"].as_str()?,
+                hit["text"].as_str()?,
+                hit["url"].as_str()?,
+            );
+            if !files.insert((repo.to_string(), path.to_string())) {
+                continue;
+            }
+            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            let excerpt = if flat.chars().count() > 175 {
+                format!("{}…", flat.chars().take(174).collect::<String>().trim_end())
+            } else {
+                flat
+            };
+            let line = format!("- [{repo}] {section} — {url} — {excerpt}");
+            if line.chars().count() <= 460 {
+                passages.push(json!({"repo":repo,"revision":hit["revision"],"line":line,"score":hit["score"]}));
+            }
+            if passages.len() == 3 {
+                break;
+            }
+        }
+        Some(passages)
+    }
+
+    pub(in crate::memory::retrieval) async fn admit_task_passages(
+        &self,
+        scope: &Scope,
+        fence: &Fence,
+        mut rows: Vec<Value>,
+    ) -> Option<Vec<Value>> {
+        let mut access = self.gate(scope, fence).await.ok()?;
+        let permitted = permitted_repos(&mut access, scope).await.ok()?;
+        rows.retain(|r| permitted.iter().any(|name| r["repo"] == *name));
+        access.commit().await.ok()?;
+        Some(rows)
+    }
+}
+
+/// A composed pack can outlive the index that supplied its excerpts. Refuse
+/// its stored text once the published project revision or source access changes.
+pub(in crate::memory) async fn current_project_revision(a: &mut Access, revision: &str) -> bool {
+    let scope = a.scope.clone();
+    if scope.scope_type != "project" || !scope.sensitivities.iter().any(|s| s == "internal") {
+        return false;
+    }
+    let Some(path) = location(&scope, &a.fence, &Recall::default(), false, Purpose::Recall) else {
+        return false;
+    };
+    if !permitted_repos(a, &scope)
+        .await
+        .is_ok_and(|r| r.contains(&scope.upstream_project_id))
+    {
+        return false;
+    }
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .pragma("trusted_schema", "OFF");
+    let Ok(mut db) = SqliteConnection::connect_with(&options).await else {
+        return false;
+    };
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM heads,library WHERE library.version=1
+       AND library.account=? AND heads.repo=? AND heads.revision=?)",
+    )
+    .bind(scope.tenant_id.to_string())
+    .bind(scope.upstream_project_id)
+    .bind(revision)
+    .fetch_one(&mut db)
+    .await
+    .unwrap_or(false)
+}

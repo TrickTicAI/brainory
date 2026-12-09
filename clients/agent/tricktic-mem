@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""The tricktic-mem command, with one scoped ADE authority and safe errors."""
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import sys
+from capture.transport import Client, ClientError, internal_execution
+from capture.state import State
+from documents.intake import DocumentError, prepare_document
+
+NATIVE={"capture","outbox-status","outbox-replay","sync-local-memories","local-sync-status","local-sync-retry"}
+JSON_STDIN={"recall","remember","correct","forget"}
+
+def host_syntax(argv):
+    """The agent command syntax (host credential), unless an ADE caller pipes JSON."""
+    if not argv or argv[0] in NATIVE:
+        return False
+    if argv[0] in JSON_STDIN and len(argv)==1 and not sys.stdin.isatty():
+        return False
+    if argv[0]=="ingest":
+        from host.client import available
+        return available() and not ade_workspace()
+    if argv[0]=="ingest-local-memory":
+        sys.argv[1:2]=["sync-local-memories"]
+        return False
+    return True
+
+def ade_workspace():
+    try:
+        from capture.collector import workspace
+        workspace(Client().config,os.getcwd(),verify_revision=False)
+        return True
+    except Exception:
+        return False
+
+def main():
+    if internal_execution():
+        return 0
+    if host_syntax(sys.argv[1:]):
+        if sys.argv[1:2]==["ingest"]:
+            return host_ingest(sys.argv[2:])
+        from host.cli import main as host_main
+        return host_main(sys.argv[1:])
+    p=argparse.ArgumentParser(prog="tricktic-mem")
+    p.add_argument("command",choices=["recall","remember","correct","forget","capture","ingest","outbox-status","outbox-replay","sync-local-memories","local-sync-status","local-sync-retry"])
+    p.add_argument("source", nargs="?", help="document path or HTTP(S) URL for ingest")
+    p.add_argument("--root", help="verified source root for a local document")
+    p.add_argument("--chunk-chars", type=int, default=1800)
+    p.add_argument("--dir", help="selected attested checkout or memory directory")
+    p.add_argument("--all-projects", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--review", action="store_true", help="preview current whole files and confirm each source")
+    p.add_argument("--include-user", action="store_true", help="explicitly opt user-type files into reviewed sync")
+    p.add_argument("--final-import", action="store_true",
+                   help="import Claude's own notes once its memory is off, skipping duplicates; "
+                        "imported folders then stop syncing automatically (files on disk are kept)")
+    p.add_argument("--metrix-queue", nargs="?", const="", metavar="DIR",
+                   # Migration from the earlier Metrix client only: accepted, not listed.
+                   help=argparse.SUPPRESS)
+    args=p.parse_args()
+    try:
+        if args.command in {"sync-local-memories","local-sync-status","local-sync-retry"} and not args.review:
+            from local_sync import host
+            if host.available():
+                return host_local_sync(args, host)
+        if args.metrix_queue is not None or args.final_import:
+            raise ClientError("host_credential_required")
+        if args.command in {"sync-local-memories","local-sync-status","local-sync-retry"}:
+            from local_sync.state import State as LocalState
+            from local_sync.client import sync
+            def confirm(path, file, action):
+                print(f"{action}: {path}", file=sys.stderr)
+                if file:
+                    print(f"Title: {file['title']}\nMemory type: {file['memory_type']}\nSummary: {file['summary']}\n\n{file['content']}", file=sys.stderr)
+                else:
+                    print("The deleted source's linked twin will be archived.", file=sys.stderr)
+                return input("Type sync to confirm this exact source: ") == "sync"
+            state=LocalState()
+            try:
+                with state.locked():
+                    if args.command=="local-sync-status":
+                        result=state.status()
+                    else:
+                        from local_sync.transport import LocalClient
+                        client=Client() if args.review or args.dry_run else LocalClient()
+                        if args.command=="local-sync-retry":
+                            result={"delivered":state.drain(client,client.request("/local-sync/roots")["roots"]),**state.status()}
+                        else:
+                            result=sync(client,state,args.dir,args.all_projects,args.dry_run,args.review,args.include_user,confirm)
+                    print(json.dumps(result))
+            finally:
+                state.close()
+        elif args.command=="ingest":
+            if not args.source:
+                raise DocumentError("Select a document path or HTTP(S) URL.")
+            client=Client()
+            def admit(kind, ref):
+                client.request("/documents/admission", {"source_kind":kind,"source_ref":ref})
+            prepared=prepare_document(args.source,args.root,admit,args.chunk_chars)
+            body=json.dumps(prepared,separators=(",", ":"),ensure_ascii=False).encode()
+            key=hmac.new(client.config["token"].encode(),body,hashlib.sha256).hexdigest()
+            result=client.request("/documents/ingest",prepared,key)
+            print(json.dumps({"status":"queued_for_processing","document_id":result["id"],
+                              "chunk_count":result["chunk_count"],"replayed":result["replayed"]}))
+        elif args.command.startswith("outbox-"):
+            client=Client(cwd=args.dir)
+            s=State(client.state_root())
+            try:
+                with s.locked():
+                    if args.command=="outbox-replay":
+                        print(json.dumps({"delivered":s.drain(client,redrain=True)}))
+                    else:
+                        print(json.dumps(dict(s.db.execute("SELECT CASE quarantine WHEN 1 THEN 'quarantined' ELSE 'queued' END,count(*) FROM outbox GROUP BY quarantine"))))
+            finally:
+                s.close()
+        else:
+            raw=sys.stdin.buffer.read(65537)
+            if len(raw)>65536:
+                raise ClientError("payload_too_large")
+            if args.command=="capture":
+                from capture.collector import process
+                payload=json.loads(raw)
+                print(json.dumps({"status":process(payload,payload.get("agent","claude"))}))
+            else:
+                print(json.dumps(Client().rpc(args.command,json.loads(raw))))
+        return 0
+    except Exception as exc:
+        if args.command in {"sync-local-memories","local-sync-status","local-sync-retry"}:
+            reason=exc.reason if isinstance(exc,ClientError) else "client_unavailable"
+            print(f"Local memory sync rejected ({reason}). Automatic sync needs its dedicated ingress configuration; --review and --dry-run need an explicit scoped owner configuration. Verify the attested project and capture policy.",file=sys.stderr)
+            return 1
+        if args.command=="ingest" and isinstance(exc,DocumentError):
+            print(str(exc),file=sys.stderr)
+            return 1
+        if args.command=="ingest" and isinstance(exc,ClientError):
+            print(f"Document intake rejected ({exc.reason}). Check Memory capture policy, source exclusions and client connection.",file=sys.stderr)
+            return 1
+        print("Memory client unavailable; verify its scoped configuration.",file=sys.stderr)
+        return 1
+def host_local_sync(args, host):
+    """EX-15: local memory files through the host credential (no ADE
+    local-memory credential on this home). Review needs an owner client."""
+    state=host.state()
+    try:
+        with state.locked():
+            if args.command=="local-sync-status":
+                result={"mode":"host",**state.status()}
+            elif args.command=="local-sync-retry":
+                session=host.Session()
+                for directory in host.directories(all_projects=True):
+                    try:
+                        session.target(directory)
+                    except ClientError:
+                        pass
+                result={"mode":"host","delivered":session.drain(state),**state.status()}
+            elif args.metrix_queue is not None:
+                paths,skipped=host.metrix_queue(args.metrix_queue or None)
+                results=host.sync_paths(paths,state,args.dry_run)
+                result=host.summary(results,source="metrix_queue",entries_skipped=skipped,queue="kept")
+            elif args.final_import:
+                selected=host.directories(args.dir,args.all_projects)
+                results,folders=host.import_directories(selected,state,args.dry_run)
+                result=host.summary(results,source="final_import",directories=len(selected),
+                                    imported_folders=sum(f["imported"] for f in folders),
+                                    live_folders=[f["directory"] for f in folders if not f["imported"]])
+            else:
+                # EX-79: imported folders are no longer live sources.
+                selected=host.directories(args.dir,args.all_projects)
+                live=[d for d in selected if not state.imported(d)]
+                result=host.summary(host.sync_directories(live,state,args.dry_run),directories=len(live),
+                                    imported_folders_skipped=len(selected)-len(live))
+        print(json.dumps(result))
+        return 0
+    except ClientError as exc:
+        print(f"Local memory sync rejected ({exc.reason}). The host credential needs the owner's local-sync authorization, and the folder must belong to a project with memory or lie outside any repository.",file=sys.stderr)
+        return 1
+    finally:
+        state.close()
+
+def host_ingest(argv):
+    """Document intake to this repository's memory, or global with --global."""
+    p=argparse.ArgumentParser(prog="tricktic-mem ingest")
+    p.add_argument("source")
+    p.add_argument("--root")
+    p.add_argument("--chunk-chars", type=int, default=1800)
+    p.add_argument("--project")
+    p.add_argument("--global", dest="global_scope", action="store_true")
+    p.add_argument("--json", action="store_true")
+    args=p.parse_args(argv)
+    try:
+        from host.client import GLOBAL, HostClient, detect_project
+        project=args.project or detect_project(os.getcwd())
+        client=HostClient(GLOBAL if args.global_scope or not project else "project:"+project)
+        def admit(kind, ref):
+            client.request("/documents/admission", {"source_kind":kind,"source_ref":ref})
+        prepared=prepare_document(args.source,args.root,admit,args.chunk_chars)
+        body=json.dumps(prepared,separators=(",", ":"),ensure_ascii=False).encode()
+        key=hmac.new(client.config["token"].encode(),body,hashlib.sha256).hexdigest()
+        result=client.request("/documents/ingest",prepared,key)
+        print(json.dumps({"status":"queued_for_processing","document_id":result["id"],
+                          "chunk_count":result["chunk_count"],"replayed":result["replayed"]}))
+        return 0
+    except DocumentError as exc:
+        print(str(exc),file=sys.stderr)
+        return 1
+    except ClientError as exc:
+        print(f"Document intake rejected ({exc.reason}). Check Memory capture policy, source exclusions and client connection.",file=sys.stderr)
+        return 1
+
+if __name__=="__main__":
+    raise SystemExit(main())

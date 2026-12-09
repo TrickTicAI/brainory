@@ -1,0 +1,10 @@
+{
+  "managed": true,
+  "policy": {"mode": "follow_latest"},
+  "revision": 2,
+  "in_use": "1.0.0",
+  "last_check": "2026-10-14T12:00:00Z",
+  "candidate": "1.1.0",
+  "reason": "The CLI failed Memory's authenticated structured-output check.",
+  "refused": true
+}

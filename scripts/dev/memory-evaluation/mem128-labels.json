@@ -1,0 +1,41 @@
+{
+  "locale": [
+    "m1"
+  ],
+  "publish": [
+    "m1"
+  ],
+  "semantic": [
+    "m1"
+  ],
+  "changed": [
+    "m2"
+  ],
+  "cause": [
+    "m1"
+  ],
+  "chain": [
+    "m1",
+    "m2"
+  ],
+  "conflict": [
+    "m1",
+    "m2"
+  ],
+  "unknown": [
+    "m2"
+  ],
+  "noise": [
+    "m2"
+  ],
+  "negative": [
+    "m3"
+  ],
+  "negation": [
+    "m1"
+  ],
+  "qualified": [
+    "m1",
+    "m2"
+  ]
+}

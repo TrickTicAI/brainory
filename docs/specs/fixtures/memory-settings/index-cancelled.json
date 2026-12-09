@@ -1,0 +1,35 @@
+{
+  "contract": "tricktic.memory.settings.v1",
+  "index": {
+    "state": "cancelled",
+    "revision": 2,
+    "model": {
+      "choice": "openrouter.a41c09e2b6f3",
+      "provider": "openrouter",
+      "model": "openai/text-embedding-3-small",
+      "name": "OpenAI: Text Embedding 3 Small"
+    },
+    "started_at": "2026-10-11T10:02:00Z",
+    "finished_at": "2026-10-11T10:09:30Z",
+    "projects": {
+      "total": 7,
+      "ready": 3,
+      "indexing": 2,
+      "waiting": 1,
+      "blocked": 1,
+      "failed": 0
+    },
+    "memories": {
+      "total": 2140,
+      "indexed": 1260
+    },
+    "problems": [
+      {
+        "project": "example-notes",
+        "state": "blocked",
+        "reason": "Background model access is off for this project, or its model rules or account key do not allow the Search model."
+      }
+    ],
+    "message": "Cancelled. Projects that had not switched keep their old index; nothing was removed. Start again to continue."
+  }
+}
