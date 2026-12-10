@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { App } from '../App'
-import { createClient } from '../api/client'
+import { createClient, type Transport } from '../api/client'
 import { createFakeBackend } from '../fake/backend'
 import { choiceOf } from '../fake/catalog'
 import {
@@ -14,8 +14,17 @@ function open(scenario: ScenarioName, hash = '') {
   window.location.hash = hash
   let now = NOW
   const backend = createFakeBackend({ scenario, now: () => now })
-  const view = render(<App api={createClient(backend.transport)} pollMs={15} now={() => now} />)
-  return { backend, later: (ms: number) => { now += ms }, ...view }
+  // An overview can answer slower than the guide polls, as on a busy machine.
+  const slow = { overviewMs: 0 }
+  const transport: Transport = async (input, init) => {
+    const reply = await backend.transport(input, init)
+    if (slow.overviewMs && new URL(input, 'http://site').pathname.endsWith('/overview')) {
+      await new Promise(resolve => setTimeout(resolve, slow.overviewMs))
+    }
+    return reply
+  }
+  const view = render(<App api={createClient(transport)} pollMs={15} now={() => now} />)
+  return { backend, slow, later: (ms: number) => { now += ms }, ...view }
 }
 const type = (label: string | RegExp, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } })
 const press = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }))
@@ -269,6 +278,22 @@ describe('the guide', () => {
     expect(rail()[4]).toEqual(['models', 'current'])
     fireEvent.click(within(await screen.findByTestId('background-work')).getByRole('button', { name: 'Turn on for every project' }))
     await waitFor(() => expect(rail()[4]).toEqual(['models', 'done']))
+  })
+
+  it('offers background work when the overview answers slower than the guide polls (EX-250)', async () => {
+    const { backend, slow } = await signedInGuide()
+    backend.state.accounts.openrouter = { ...backend.state.accounts.openrouter, connected: true, verified: true }
+    go('models')
+    await screen.findByTestId('step-models')
+    // Each answer now takes several poll intervals. A reload must not throw
+    // the answer in flight away, or the guide never sees the applied roles.
+    slow.overviewMs = 120
+    for (const [role, model] of [['search', 'voyageai/voyage-4-large'], ['ranking', 'voyageai/rerank-3'], ['writer', 'google/gemini-2.5-flash'], ['judge', 'google/gemini-2.5-flash']] as const) {
+      backend.state.roles[role] = { revision: 3, applied: choiceOf(model), lastSuccess: new Date(NOW).toISOString(), following: 1 }
+    }
+    await waitFor(() => expect(screen.getAllByRole('status')[0].textContent).toContain('turn background work on'), { timeout: 2000 })
+    fireEvent.click(within(await screen.findByTestId('background-work')).getByRole('button', { name: 'Turn on for every project' }))
+    await waitFor(() => expect(rail()[4]).toEqual(['models', 'done']), { timeout: 2000 })
   })
 
   it('connects the first coding agent with a copyable step and shows when it has run', async () => {
