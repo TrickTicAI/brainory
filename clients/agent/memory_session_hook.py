@@ -75,6 +75,9 @@ def ade_session(payload,agent):
                 process(payload,agent,client)
             except Exception:
                 pass  # Recall remains separately authorized in Read only.
+        if holdout:
+            from memory_search_hint import clear
+            clear(payload, agent)
         if holdout and not standing_only:
             from native_evidence import withheld
             withheld("causal_ab_holdout")
@@ -169,12 +172,15 @@ def emit(payload,text):
     text=present(text,variant())
     print(json.dumps({"hookSpecificOutput":{"hookEventName":payload.get("hook_event_name","UserPromptSubmit"),
                       "additionalContext":text}}), flush=True)
+    from memory_search_hint import delivered
+    delivered(payload, text)
     from capture.profiles import acknowledge_output
     acknowledge_output(text)
 
 def main(agent="claude"):
     from capture.profiles import reset_output, acknowledge_output
     reset_output()
+    payload = None
     if internal_execution():
         return 0
     try:
@@ -183,6 +189,8 @@ def main(agent="claude"):
             return 0
         payload=json.loads(raw)
         if isinstance(payload, dict):
+            payload.pop("_search_hint_task", None)
+            payload.pop("_search_hint_classified", None)
             from native_evidence import start
             start(payload, agent)
         if agent=="claude" and isinstance(payload,dict) and payload.get("hook_event_name")=="SessionStart":
@@ -216,6 +224,10 @@ def main(agent="claude"):
         refused(exc.reason)
     except Exception:
         pass
+    finally:
+        if isinstance(payload, dict) and not payload.get("_search_hint_classified"):
+            from memory_search_hint import clear
+            clear(payload, agent)
     acknowledge_output("")
     from native_evidence import finish
     finish()

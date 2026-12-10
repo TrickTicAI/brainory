@@ -21,13 +21,13 @@ class CodexUnavailable(Exception):
 # Earlier releases pointed Codex at the shared script, bare and then behind an
 # `env` prefix. Recognise those so an upgrade replaces its own handler instead
 # of adding a second one that recalls twice per prompt.
-OWNED_SCRIPTS = {"codex_session_hook.py", "memory_session_hook.py"}
+OWNED_SCRIPTS = {"codex_session_hook.py", "memory_session_hook.py", "memory_search_hint.py"}
 
 
 def desired_hooks(root, specs):
     # ADR-128: each host's owner trusted this exact string. It must stay
     # byte-identical across releases; see scripts/memory/fixtures/codex-hook-contract.json.
-    return {spec["event"]: {"hooks": [{"type": "command", "timeout": 600, "command": shlex.join([
+    return {spec["event"]: {"hooks": [{"type": "command", "timeout": spec.get("timeout", 600), "command": shlex.join([
         "python3", str(root / spec["script"]), *spec.get("args", [])])}]}
         for spec in specs if "codex" in spec.get("clients", ["claude"])}
 
@@ -167,7 +167,7 @@ def run(mode, home, root, specs):
     if mode == "add":
         config_path.parent.mkdir(parents=True, exist_ok=True)
     expected = desired_hooks(root, specs)
-    if len(expected) != 2:
+    if set(expected) not in ({"SessionStart", "UserPromptSubmit"}, {"SessionStart", "UserPromptSubmit", "PreToolUse"}):
         raise ValueError("invalid manifest")
     # Only a Codex that has the feature gets the pin; an older one would not
     # know the key.

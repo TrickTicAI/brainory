@@ -96,6 +96,9 @@ impl Providers {
         if !self.enabled || !p.internal {
             return Err(Error::Denied);
         }
+        if !worker && matches!(p.reference.purpose, Purpose::Recall | Purpose::Replay) {
+            return self.rerank_current(p.reference).await;
+        }
         let scope = &p.reference.scope;
         let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_facade_grants g JOIN memory_item_store_state s ON s.binding_id=g.binding_id JOIN memory_facade_bindings b ON b.id=s.binding_id JOIN memory_facade_accounts a ON a.id=b.account_id JOIN memory_facade_authorities v ON v.id=a.authority_id WHERE g.binding_id=$1 AND g.actor_id=$2 AND g.revision=$3 AND g.revoked_at IS NULL AND g.expires_at>clock_timestamp() AND security_authority_current(g.security_generation) AND s.fixture_only=$8 AND s.restore_ready AND s.policy_epochs=$4 AND s.permission_revision=$5 AND s.deletion_watermark=$6 AND b.account_id=$7 AND b.revoked_at IS NULL AND a.revoked_at IS NULL AND v.revoked_at IS NULL)")
             .bind(scope.binding_id).bind(scope.actor_id).bind(scope.grant_revision).bind(&p.reference.fence.policy_epochs).bind(p.reference.fence.permission_revision).bind(p.reference.fence.deletion_watermark).bind(scope.tenant_id).bind(self.context.fixture()).fetch_one(&self.pool).await?;
@@ -125,8 +128,6 @@ impl Providers {
                     return Err(Error::Cancelled);
                 }
             }
-        } else if matches!(p.reference.purpose, Purpose::Recall | Purpose::Replay) {
-            self.rerank_current(p.reference).await?;
         } else if p.reference.purpose != Purpose::Setup
             || !p.reference.sources.is_empty()
             || scope.actor_kind != memory_protocol::memory::ActorKind::Owner

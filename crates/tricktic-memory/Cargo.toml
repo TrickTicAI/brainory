@@ -15,6 +15,7 @@ chacha20poly1305 = "0.10"
 libc.workspace = true
 hex = "0.4"
 flate2.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tar = "0.4"
 ring = "0.17"
 hmac = "0.12"
@@ -47,3 +48,7 @@ tower.workspace = true
 [[example]]
 name = "memory-save-replay"
 path = "../../scripts/ops/memory_replay_worker.rs"
+
+[[example]]
+name = "repo-file-use-replay"
+path = "../../scripts/ops/repo_file_use_replay.rs"

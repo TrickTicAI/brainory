@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+import shlex
 from pathlib import Path
 from .excerpts import remember_turn
 
@@ -294,6 +295,48 @@ def _remember_unique(items: list[str], value) -> None:
     bounded = str(value)
     if bounded not in items and len(items) < MAX_ITEMS:
         items.append(bounded)
+
+
+def remember_read_paths(files, command, cwd):
+    """Literal file operands only. Never evaluate commands or capture read content."""
+    if isinstance(command, list) and all(isinstance(arg, str) for arg in command):
+        if len(command) == 3 and Path(command[0]).name in {"bash", "sh", "zsh"} and command[1] in {"-c", "-lc"}:
+            command = command[2]
+        else:
+            command = shlex.join(command)
+    if not isinstance(command, str) or len(command) > 4096 or not isinstance(cwd, str):
+        return
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return
+    if not words or words[0] not in {"cat", "head", "tail", "sed", "nl"}:
+        return
+    # Abstain on compound commands, shell expansion and redirection.
+    if any(c in command for c in "|;&<>$`*?\n"):
+        return
+    operands = words[1:]
+    if words[0] == "sed":
+        # Only a line-range print. A sed program may itself look like a path.
+        if operands[:1] == ["-n"]:
+            operands = operands[1:]
+        if not operands or not re.fullmatch(r"\d+(?:,\d+)?p", operands[0]):
+            return
+        operands = operands[1:]
+    elif words[0] in {"head", "tail"} and operands[:1] in (["-n"], ["-c"]):
+        if len(operands) < 2 or not operands[1].lstrip("+-").isdigit():
+            return
+        operands = operands[2:]
+    if operands[:1] == ["--"]:
+        operands = operands[1:]
+    if any(arg.startswith("-") for arg in operands):
+        return
+    for arg in operands:
+        if (not arg.startswith("-") and re.fullmatch(r"[\w./@ +~-]+", arg)
+                and ("." in Path(arg).name or "/" in arg) and not arg.startswith("~")):
+            path = os.path.normpath(os.path.join(cwd, arg))
+            if len(path) <= MAX_PATH_LEN:
+                _remember_unique(files, path)
 
 
 def _dedupe(items: list[str]) -> list[str]:

@@ -12,6 +12,8 @@ struct CachedRanking<T> {
 #[derive(Default)]
 struct AttemptCache {
     retryable: bool,
+    ranked_corpus_change: bool,
+    cached_rank_only: bool,
     jev_attempted: bool,
     transient_failure: bool,
     embedding: Option<(Option<ModelSpace>, i64, provider::Embedding)>,
@@ -128,21 +130,9 @@ impl Retrieval {
                         chooser_extra_ms: extra,
                         ..Default::default()
                     };
-                    let first = Box::pin(self.execute(
-                        scope,
-                        fence,
-                        q.clone(),
-                        hook,
-                        purpose,
-                        started,
-                        &mut reuse,
-                    ))
-                    .await;
-                    let result = if matches!(first, Err(Error::Conflict)) && reuse.retryable {
-                        // Exactly one fresh attempt under the original absolute
-                        // deadline and original policy fence. Off/erasure never
-                        // acquire a fresh grant merely because content changed.
-                        Box::pin(self.execute(
+                    let mut attempt = 1;
+                    let mut reply = loop {
+                        let result = Box::pin(self.execute(
                             scope,
                             fence,
                             q.clone(),
@@ -151,11 +141,24 @@ impl Retrieval {
                             started,
                             &mut reuse,
                         ))
-                        .await
-                    } else {
-                        first
+                        .await;
+                        if !matches!(result, Err(Error::Conflict)) || !reuse.retryable {
+                            break result?;
+                        }
+                        match attempt {
+                            1 => (),
+                            // A second corpus change can arrive while a successful
+                            // rerank is in flight. Re-select once under the same
+                            // fence and deadline, using only already scored inputs.
+                            2 if matches!(purpose, Purpose::Recall)
+                                && reuse.ranked_corpus_change =>
+                            {
+                                reuse.cached_rank_only = true;
+                            }
+                            _ => break result?,
+                        }
+                        attempt += 1;
                     };
-                    let mut reply = result?;
                     if let Some(path) = &reuse.library {
                         if reply["causal_ab_holdout"] != true {
                             let embedding = reuse.embedding.as_ref().map(|(_, _, e)| e);
@@ -196,7 +199,7 @@ impl Retrieval {
         };
         let (observation, mut result, mut timing, deadline_exhausted) = finished?;
         if let (Ok(reply), Some(rows)) = (&mut result, passages) {
-            if reply["causal_ab_holdout"] != true && !rows.is_empty() {
+            if reply["causal_ab_holdout"] != true {
                 if let Ok(Some(admitted)) = tokio::time::timeout_at(
                     rules_deadline.min(tokio::time::Instant::now() + Duration::from_millis(50)),
                     self.admit_task_passages(scope, fence, rows),
@@ -231,12 +234,13 @@ impl Retrieval {
     ) -> Result<Value> {
         #[cfg(test)]
         let mut profile = super::profile::Timeline::new("engine");
-        // A busy indexer can advance the snapshot again during the one
-        // permitted retry. On that retry, admit the original fence before
-        // selection and keep that transaction through candidate readmission.
+        // A busy indexer can advance the snapshot again during recovery.
+        // Admit the original fence before reselecting, and keep that
+        // transaction through candidate readmission.
         // The normal first attempt leaves writers free during the SQL scan.
         let stable_selection =
             std::mem::take(&mut reuse.retryable) && matches!(purpose, Purpose::Recall);
+        reuse.ranked_corpus_change = false;
         timing::attempt();
         let snapshot_started = tokio::time::Instant::now();
         timing::checkpoint(Stage::Authorization).await;
@@ -317,6 +321,9 @@ impl Retrieval {
         let jev_active = jev_settings
             .as_ref()
             .is_some_and(|s| s.config.mode != memory_protocol::memory::providers::jev::Mode::Off);
+        if reuse.cached_rank_only && jev_active {
+            return Err(Error::Conflict);
+        }
         timing::checkpoint(Stage::SelectionCache).await;
         let mut snapshot = a.snapshot;
         // EX-185: the owner's task-start chooser; a cached selection made
@@ -390,13 +397,20 @@ impl Retrieval {
                 sources: vec![],
             };
             match providers
-                .query_embedding_bounded(&reference, space, &q.query, embedding_ms)
+                .query_embedding_for_lookup(
+                    &reference,
+                    space,
+                    &q.query,
+                    embedding_ms,
+                    reuse.cached_rank_only,
+                )
                 .await
             {
                 Ok(e) if provider::compatible(&e, space) => {
                     embedding = Some(e);
                     degradation = None;
                 }
+                _ if reuse.cached_rank_only => return Err(Error::Conflict),
                 Err(e) => {
                     degradation = Some(degraded("embedding", provider_reason(&e), false));
                 }
@@ -405,6 +419,9 @@ impl Retrieval {
                 }
             }
         } else if let Some(p) = provider {
+            if reuse.cached_rank_only {
+                return Err(Error::Conflict);
+            }
             attempted_embedding = true;
             timing::mark(Stage::EmbeddingDispatch);
             match tokio::time::timeout(Duration::from_millis(embedding_ms), p.embed(&q.query)).await
@@ -703,6 +720,8 @@ impl Retrieval {
                 timing::checkpoint(Stage::PostRerankAuthorization).await;
                 a.recheck().await?;
                 Ok(cached)
+            } else if reuse.cached_rank_only {
+                return Err(Error::Conflict);
             } else {
                 a.commit().await?;
                 // EX-215: a task start asks the reranker the task itself as
@@ -809,7 +828,10 @@ impl Retrieval {
             }
             if refresh_needed {
                 reuse.retryable = true;
-                if !scores.iter().any(|s| s.rerank.is_some()) {
+                let scored = scores.iter().any(|s| s.rerank.is_some());
+                reuse.ranked_corpus_change =
+                    scored && corpus_changed && !model_changed && !jev_active;
+                if !scored {
                     remember_rerank_failure(reuse, &mut degradation, &reranking, rerank_ms);
                 }
                 return Err(Error::Conflict);
@@ -850,6 +872,8 @@ impl Retrieval {
                 timing::checkpoint(Stage::PostRerankAuthorization).await;
                 a.recheck().await?;
                 Ok(Ok(cached.value.clone()))
+            } else if reuse.cached_rank_only {
+                return Err(Error::Conflict);
             } else {
                 a.commit().await?;
                 timing::mark(Stage::RerankDispatch);
@@ -912,11 +936,17 @@ impl Retrieval {
             }
             if refresh_needed {
                 reuse.retryable = true;
-                if !scores.iter().any(|s| s.rerank.is_some()) {
+                let scored = scores.iter().any(|s| s.rerank.is_some());
+                reuse.ranked_corpus_change =
+                    scored && corpus_changed && !model_changed && !jev_active;
+                if !scored {
                     remember_rerank_failure(reuse, &mut degradation, &reranking, rerank_ms);
                 }
                 return Err(Error::Conflict);
             }
+        }
+        if reuse.cached_rank_only && !scores.iter().any(|s| s.rerank.is_some()) {
+            return Err(Error::Conflict);
         }
         if wants_rerank && can_rerank && !scores.iter().any(|s| s.rerank.is_some()) {
             remember_rerank_failure(reuse, &mut degradation, &reranking, rerank_ms);
@@ -1299,6 +1329,7 @@ impl Retrieval {
                 let asked = std::time::Instant::now();
                 let choice = match reuse.chooser.as_ref().filter(|(v, _)| *v == ids) {
                     Some((_, choice)) => choice.clone(),
+                    None if reuse.cached_rank_only => return Err(Error::Conflict),
                     None => {
                         a.commit().await?;
                         let deadline = started

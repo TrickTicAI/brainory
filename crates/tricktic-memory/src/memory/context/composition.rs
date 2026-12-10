@@ -377,6 +377,15 @@ impl Context {
                         &s.upstream_project_id,
                     );
                 }
+            } else if recall["task_repo_passages"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            {
+                integrated::add_passages(
+                    &mut brief,
+                    &recall["task_repo_passages"],
+                    &s.upstream_project_id,
+                );
             }
             Some(brief)
         } else {

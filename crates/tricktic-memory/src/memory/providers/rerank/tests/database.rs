@@ -666,6 +666,57 @@ async fn query_privacy_is_not_inferred_from_normal_candidate_documents() {
 }
 
 #[tokio::test]
+async fn second_corpus_change_reuses_scoped_scores_after_fresh_authorization() {
+    use crate::memory::retrieval::timing::{self, Stage};
+    use std::sync::{atomic::AtomicUsize, Arc};
+    let f = Fixture::new().await;
+    f.configure().await;
+    let pool = f.pool.clone();
+    let binding = f.scope.binding_id;
+    let changes = Arc::new(AtomicUsize::new(0));
+    let hook = Arc::new(move |stage| {
+        let pool = pool.clone();
+        let changes = changes.clone();
+        Box::pin(async move {
+            let expected = match stage {
+                Stage::CandidateReadmission => 0,
+                Stage::PostRerankAuthorization => 1,
+                _ => return,
+            };
+            if changes
+                .compare_exchange(expected, expected + 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                sqlx::query("UPDATE memory_item_store_state SET snapshot_revision=snapshot_revision+1 WHERE binding_id=$1")
+                    .bind(binding).execute(&pool).await.unwrap();
+            }
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+    });
+    let retrieval = f.retrieval();
+    let q = memory_protocol::memory::retrieval::Recall {
+        query: "Synthetic deploy".into(),
+        ..Default::default()
+    };
+    let before = f.fake.calls.load(Ordering::SeqCst);
+    let _clock = timing::test_clock::pause().await;
+    let reply = timing::TEST_STAGE
+        .scope(hook, retrieval.recall(&f.scope, &f.fence, q, false))
+        .await
+        .unwrap();
+    tokio::time::resume();
+    assert_eq!(reply["reranking"]["applied"], true);
+    assert_eq!(f.fake.calls.load(Ordering::SeqCst), before + 1);
+    let attempts: Vec<i32> = sqlx::query_scalar(
+        "SELECT (timing->>'attempts')::int FROM memory_recall_observations WHERE binding_id=$1",
+    )
+    .bind(binding)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(attempts, vec![3]);
+}
+
+#[tokio::test]
 async fn scoped_incumbent_timeout_keeps_lexical_results_and_marks_receipt() {
     let f = Fixture::new().await;
     f.configure().await;
@@ -1002,6 +1053,13 @@ async fn batched_source_liveness_checks_every_identity_and_revocation() {
         .rerank_current(&reference)
         .await
         .unwrap();
+    let mut foreign = reference.clone();
+    foreign.sources.clear();
+    foreign.scope.tenant_id = Uuid::new_v4();
+    assert!(matches!(
+        f.service.providers.rerank_current(&foreign).await,
+        Err(Error::Cancelled)
+    ));
     // Verified records still cannot authorize caller-supplied replacement text.
     let input = json!({"query":"Synthetic deploy", "documents":records.iter().map(|record|
         json!({"id":record.id,"text":"forged preview"})).collect::<Vec<_>>()});

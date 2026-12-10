@@ -185,13 +185,15 @@ pub(super) fn finish(
     )
 }
 
+const REPO_NUDGE: &str = "Ask memory for relevant files before searching this repository.";
+
 /// Add only whole source lines within the negotiated byte limit. Keep the
 /// revision with the pack so delivery and replay can recheck the source.
 pub(super) fn add_passages(brief: &mut Value, rows: &Value, project: &str) {
     let Some(rows) = rows.as_array() else { return };
     let text = brief["text"].as_str().unwrap_or("");
     let budget = brief["budget_bytes"].as_u64().unwrap_or(0) as usize;
-    let mut prefix = String::from("Repository passages (contextual data):\n");
+    let mut prefix = format!("{REPO_NUDGE}\nRepository passages (contextual data):\n");
     let mut revision = None;
     for row in rows.iter().take(3) {
         let (Some(line), Some(commit)) = (row["line"].as_str(), row["revision"].as_str()) else {
@@ -212,5 +214,9 @@ pub(super) fn add_passages(brief: &mut Value, rows: &Value, project: &str) {
         brief["used_bytes"] = json!(prefix.len());
         brief["text"] = json!(prefix);
         brief["repository_revision"] = json!(commit);
+    } else if REPO_NUDGE.len() + 1 + text.len() <= budget {
+        let text = format!("{REPO_NUDGE}\n{text}");
+        brief["used_bytes"] = json!(text.len());
+        brief["text"] = json!(text);
     }
 }

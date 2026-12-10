@@ -573,7 +573,7 @@ fn task_start_passages_preserve_negotiated_bytes_and_current_project() {
         {"repo":"other","revision":"abc","line":"- excluded"},
         {"repo":"sample","revision":"abc","line":"- β in b.md"}
     ]);
-    let expected = "Repository passages (contextual data):\n- α in a.md\nOriginal";
+    let expected = "Ask memory for relevant files before searching this repository.\nRepository passages (contextual data):\n- α in a.md\nOriginal";
     let mut brief = json!({"budget_bytes":expected.len(),"text":"Original"});
     super::super::integrated::add_passages(&mut brief, &rows, "sample");
     assert_eq!(brief["text"], expected);

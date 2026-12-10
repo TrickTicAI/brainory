@@ -49,6 +49,8 @@ impl Providers {
             return Err(Error::Invalid);
         }
         let mutation = r.method != "GET";
+        // Provider lists first: no request asks a provider in its transaction.
+        self.fetch_lists(r).await;
         let mut a = self.management(&r.scope, &r.fence, mutation).await?;
         let mut receipt = None;
         let mut key = None;
@@ -166,7 +168,7 @@ impl Providers {
                 settings::record_default(a, s, &promoted).await?;
                 Ok(promoted)
             }
-            ("GET", "/settings/model-catalogs") => self.catalogs(a, false).await,
+            ("GET", "/settings/model-catalogs") => self.catalogs(a).await,
             ("POST", "/settings/model-catalogs/refresh")
                 if r.body.is_null() || r.body == json!({}) =>
             {

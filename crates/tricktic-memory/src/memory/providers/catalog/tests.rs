@@ -185,6 +185,26 @@ async fn account_list_is_cached_briefly_and_reports_stale_refused_and_unavailabl
         State::Unavailable
     );
 }
+/// EX-249: a request reads the answer its pre-transaction fetch got, and
+/// that read never asks the provider.
+#[tokio::test]
+async fn the_last_answer_is_read_without_asking_the_provider() {
+    let source = Arc::new(Fixed::default());
+    *source.account.lock().unwrap() = vec![listed("vendor/writer", true, None)];
+    let book = book(source.clone());
+    let (tenant, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let key = Material(b"fixture-only".to_vec());
+    assert_eq!(book.answered(tenant, SOURCE).state, State::Unavailable);
+    assert_eq!(source.account_fetches.load(Ordering::SeqCst), 0);
+    book.account(tenant, SOURCE, &key, false).await;
+    let held = book.answered(tenant, SOURCE);
+    assert_eq!((held.state, held.models.len()), (State::Listed, 1));
+    assert_eq!(book.answered(other, SOURCE).state, State::Unavailable);
+    source.refuse.store(true, Ordering::SeqCst);
+    book.account(tenant, SOURCE, &key, true).await;
+    assert_eq!(book.answered(tenant, SOURCE).state, State::Credentials);
+    assert_eq!(source.account_fetches.load(Ordering::SeqCst), 2);
+}
 #[tokio::test]
 async fn a_shipped_model_has_a_price_only_while_its_provider_lists_one() {
     let source = Arc::new(Fixed::default());

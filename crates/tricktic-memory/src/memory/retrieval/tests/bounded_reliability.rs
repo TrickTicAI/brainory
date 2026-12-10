@@ -91,3 +91,34 @@ async fn check_retry(automatic: bool, change_at: Stage, repeated: bool) {
             .unwrap();
     assert_eq!(receipts, 1);
 }
+
+#[tokio::test]
+async fn unavailable_asked_repository_search_counts_as_partial() {
+    let f = fixture().await;
+    for (reply, expected) in [
+        (json!({"repo_passages":[]}), ("succeeded", None)),
+        (
+            json!({"repo_status":"unavailable"}),
+            ("degraded", Some("repository_unavailable")),
+        ),
+        (
+            json!({"repo_status":"unavailable","degraded":true,"degradation":{"reason":"busy"}}),
+            ("degraded", Some("busy")),
+        ),
+    ] {
+        let id = f
+            .retrieval
+            .observe_start(&f.scope, &f.fence, &query(), false, 30000)
+            .await
+            .unwrap();
+        f.retrieval.observe_end(id, &Ok(reply), &json!({})).await;
+        let (outcome, class): (String, Option<String>) = sqlx::query_as(
+            "SELECT outcome,failure_class FROM memory_recall_observations WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!((outcome.as_str(), class.as_deref()), expected);
+    }
+}

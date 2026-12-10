@@ -69,6 +69,8 @@ if args == ['login', '--device-auth']:
 held = json.load(open(auth))['tokens']['refresh_token']
 if args == ['debug', 'models']:
     log('models ' + held)
+    if control('models-wait', ''):
+        while not os.path.exists(R + '/control/models-go'): time.sleep(0.02)
     if control('models-fail', ''): sys.exit(1)
     if control('models', ''):
         print(json.dumps({'models': json.loads(control('models', '[]'))}))
@@ -1013,6 +1015,51 @@ async fn managed_codex_refuses_tool_events_during_qualification_before_real_work
         .unwrap();
     assert!(status.refused && status.in_use.is_none());
     assert_eq!(c.log().iter().filter(|s| s.starts_with("exec ")).count(), 1);
+}
+
+/// EX-249: listing an account's models can take the provider many seconds.
+/// The request asks before it opens its transaction, so a settings change on
+/// the same account, here turning background work on as the first-run guide
+/// does, goes through while the list is still coming. Before, the change
+/// waited on the account's row until the listing ended, and a listing that
+/// outlived the CLI's deadline left the page without its models.
+#[tokio::test]
+async fn a_slow_model_list_does_not_hold_up_a_settings_change_on_the_same_account() {
+    let c = Codex::new().await;
+    c.connect("refresh-1", time::Duration::ZERO).await;
+    c.set("models-wait", "1");
+    let listed = std::sync::atomic::AtomicBool::new(false);
+    let listing = async {
+        let detail = c.f.role(Role::Writer).await;
+        listed.store(true, std::sync::atomic::Ordering::SeqCst);
+        detail
+    };
+    let change = async {
+        c.until("the provider is listing", async || {
+            c.log().iter().any(|l| l.starts_with("models "))
+        })
+        .await;
+        // A guard against a hang, not a timing claim.
+        let view: api::WorkerView = tokio::time::timeout(
+            Duration::from_secs(60),
+            c.f.account_ok("PUT", "/worker", 0, json!({"models":true,"cloud":true})),
+        )
+        .await
+        .expect("turning background work on waited for the model list");
+        assert_eq!(view.worker.models, api::Switch::On);
+        assert!(
+            !listed.load(std::sync::atomic::Ordering::SeqCst),
+            "the change went through only after the listing ended"
+        );
+        c.set("models-go", "");
+    };
+    let (detail, ()) = tokio::join!(listing, change);
+    // The list still reaches the page that asked for it.
+    assert!(detail.choices.iter().any(|m| m.model == MODEL));
+    assert_eq!(
+        c.log().iter().filter(|l| l.starts_with("models ")).count(),
+        1
+    );
 }
 
 #[tokio::test]

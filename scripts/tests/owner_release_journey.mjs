@@ -2,7 +2,7 @@
 // Codex executable replaced by a fake provider. Search/Ranking remain skipped.
 import { chromium } from 'playwright-core'
 import { execFileSync } from 'node:child_process'
-import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from 'node:fs'
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 
 const work = '/root/memory-rehearsal'
@@ -21,6 +21,22 @@ const page = await context.newPage()
 const onStep = name => page.getByTestId(`step-${name}`).waitFor({ timeout: 30000 })
 const see = (scope, words) => scope.getByText(words).first().waitFor({ timeout: 30000 })
 const next = async name => { await page.getByTestId('continue').click(); await onStep(name) }
+
+// Kept in a file: the rehearsal shows the journey's output only when it passes.
+const note = line => { console.log(line); appendFileSync(join(work, 'journey.log'), line + '\n') }
+// The disposable guest's database holds only this test's invented data.
+const snapshot = label => {
+  const sql = [
+    "SELECT b.scope_type, e.model_allowed, (SELECT string_agg(a.surface || '=' || coalesce(a.active->>'state', '?') || '@' || coalesce(a.default_revision::text, '-'), ' ' ORDER BY a.surface) FROM memory_provider_assignments a WHERE a.binding_id = b.id) AS assignments FROM memory_facade_bindings b LEFT JOIN memory_job_egress e ON e.binding_id = b.id ORDER BY b.scope_type",
+    "SELECT surface, revision FROM memory_account_model_defaults ORDER BY surface",
+    "SELECT a.pid, a.application_name, a.state, now() - a.xact_start AS age, l.mode, l.granted, left(a.query, 160) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation JOIN pg_stat_activity a ON a.pid = l.pid WHERE c.relname = 'memory_item_store_state' AND a.pid <> pg_backend_pid()",
+  ]
+  try {
+    const out = execFileSync('docker', ['exec', '--user', 'postgres', 'tricktic-memory-release-db', 'psql', '-X', '-U', 'postgres', '-d', 'memory',
+      ...sql.flatMap(q => ['-c', q])], { encoding: 'utf8', timeout: 20000 })
+    note(`--- ${label} ---\n${out}`)
+  } catch (error) { note(`--- ${label}: snapshot failed: ${error.message.slice(0, 200)}`) }
+}
 
 function agentRecall() {
   const answer = execFileSync(join(home, '.local/bin/tricktic-mem'), ['recall', 'blue ceramic teapot', '--json'], {
@@ -65,7 +81,26 @@ try {
       await card.getByRole('button', { name: 'Apply to every project', exact: true }).click()
       await see(card, /Applied\./)
     }
-    await page.getByTestId('background-work').getByRole('button', { name: 'Turn on for every project', exact: true }).click()
+    // The guide offers background work once it sees an applied role and the
+    // switch is off. A build that already has it on shows no card; the recall
+    // phases below still need the worker's judgement, so an off switch fails there.
+    snapshot('Writer and Judge applied')
+    const backgroundWork = page.getByTestId('background-work')
+    if (await backgroundWork.waitFor({ timeout: 30000 }).then(() => true, () => false)) {
+      // The card also unmounts while the guide reloads, so check the service's answer itself.
+      const [reply] = await Promise.all([
+        page.waitForResponse(r => r.request().method() === 'PUT' && new URL(r.url()).pathname.endsWith('/worker')),
+        backgroundWork.getByRole('button', { name: 'Turn on for every project', exact: true }).click(),
+      ])
+      const body = await reply.json().catch(() => ({}))
+      if (reply.status() !== 200 || body.worker?.models !== 'on') {
+        throw new Error(`Turning background work on failed: ${reply.status()} ${JSON.stringify(body).slice(0, 300)}`)
+      }
+      note(`Background work: ${JSON.stringify(body.worker)}`)
+    } else {
+      note('NOTE: the guide showed no background-work card; background work was already on.')
+      snapshot('no background-work card')
+    }
     if (!(await page.getByTestId('continue').textContent()).includes('Skip for now')) throw new Error('Models cannot be skipped')
     await next('agent')
     await page.getByRole('button', { name: 'Create the step', exact: true }).click()
@@ -97,7 +132,7 @@ try {
     const deadline = Date.now() + 90000
     for (;;) {
       try { agentRecall(); break } catch (error) {
-        if (Date.now() > deadline) throw error
+        if (Date.now() > deadline) { snapshot('recall gave up'); throw error }
         await new Promise(resolve => setTimeout(resolve, 1000))
       }
     }

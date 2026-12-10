@@ -20,21 +20,29 @@ impl Providers {
         // Read-only polls never acquire the state lock while admission holds
         // assignment shares: revocation/erasure must be able to win, without
         // lock inversion against a settings mutation.
-        let live:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_facade_grants g JOIN memory_item_store_state s ON s.binding_id=g.binding_id JOIN memory_facade_bindings b ON b.id=s.binding_id JOIN memory_facade_accounts a ON a.id=b.account_id JOIN memory_facade_authorities v ON v.id=a.authority_id WHERE g.binding_id=$1 AND g.actor_id=$2 AND g.revision=$3 AND g.revoked_at IS NULL AND g.expires_at>clock_timestamp() AND security_authority_current(g.security_generation) AND 'recall'=ANY(g.capabilities) AND s.fixture_only=$10 AND s.restore_ready AND s.mode<>'off' AND s.policy_epochs=$4 AND s.permission_revision=$5 AND s.deletion_watermark=$6 AND b.revision=$7 AND v.id=$8 AND v.epoch=$9 AND b.revoked_at IS NULL AND a.revoked_at IS NULL AND v.revoked_at IS NULL)")
-            .bind(r.scope.binding_id).bind(r.scope.actor_id).bind(r.scope.grant_revision).bind(&r.fence.policy_epochs).bind(r.fence.permission_revision).bind(r.fence.deletion_watermark).bind(r.scope.binding_revision).bind(r.scope.authority_id).bind(r.scope.authority_epoch).bind(self.context.fixture()).fetch_one(&self.pool).await?;
-        if !live {
-            return Err(Error::Cancelled);
-        }
-        // Check the complete source set in one snapshot/round trip. The
-        // periodic revocation poll must not cost one query per incarnation.
+        // One snapshot checks the recall capability, its tenant and authority,
+        // and every source incarnation. This also serves the dispatch polls.
         let live: bool = sqlx::query_scalar(
-            "SELECT NOT EXISTS (
-                SELECT 1 FROM jsonb_to_recordset($3::jsonb)
+            "SELECT EXISTS (
+                SELECT 1 FROM memory_facade_grants g
+                JOIN memory_item_store_state s ON s.binding_id=g.binding_id
+                JOIN memory_facade_bindings b ON b.id=s.binding_id
+                JOIN memory_facade_accounts a ON a.id=b.account_id
+                JOIN memory_facade_authorities v ON v.id=a.authority_id
+                WHERE g.binding_id=$1 AND g.actor_id=$2 AND g.revision=$3
+                AND g.revoked_at IS NULL AND g.expires_at>clock_timestamp()
+                AND security_authority_current(g.security_generation) AND 'recall'=ANY(g.capabilities)
+                AND s.fixture_only=$10 AND s.restore_ready AND s.mode<>'off'
+                AND s.policy_epochs=$4 AND s.permission_revision=$5 AND s.deletion_watermark=$6
+                AND b.account_id=$11 AND b.revision=$7 AND v.id=$8 AND v.epoch=$9
+                AND b.revoked_at IS NULL AND a.revoked_at IS NULL AND v.revoked_at IS NULL
+            ) AND NOT EXISTS (
+                SELECT 1 FROM jsonb_to_recordset($12::jsonb)
                     AS expected(id text, revision bigint, lineage uuid, incarnation uuid)
                 WHERE NOT EXISTS (
                     SELECT 1 FROM memory_item_versions v
                     JOIN memory_item_sources s ON s.tenant_id=v.tenant_id AND s.item_id=v.id
-                    WHERE v.tenant_id=$1 AND v.binding_id=$2 AND v.id=expected.id
+                    WHERE v.tenant_id=$11 AND v.binding_id=$1 AND v.id=expected.id
                     AND v.revision=expected.revision AND v.lineage_id=expected.lineage
                     AND v.is_latest AND v.status='active' AND v.payload IS NOT NULL
                     AND s.incarnation_id=expected.incarnation AND s.payload IS NOT NULL
@@ -47,8 +55,17 @@ impl Providers {
                 )
             )",
         )
-        .bind(r.scope.tenant_id)
         .bind(r.scope.binding_id)
+        .bind(r.scope.actor_id)
+        .bind(r.scope.grant_revision)
+        .bind(&r.fence.policy_epochs)
+        .bind(r.fence.permission_revision)
+        .bind(r.fence.deletion_watermark)
+        .bind(r.scope.binding_revision)
+        .bind(r.scope.authority_id)
+        .bind(r.scope.authority_epoch)
+        .bind(self.context.fixture())
+        .bind(r.scope.tenant_id)
         .bind(serde_json::to_value(&r.sources)?)
         .fetch_one(&self.pool)
         .await?;

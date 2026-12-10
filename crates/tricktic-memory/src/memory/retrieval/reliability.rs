@@ -25,6 +25,12 @@ impl Retrieval {
     pub(super) async fn observe_end(&self, id: Uuid, result: &Result<Value>, timing: &Value) {
         let (outcome, class) = match result {
             Ok(v) if v["degraded"] == true => ("degraded", v["degradation"]["reason"].as_str()),
+            // An asked lookup can deliver ordinary memories while its eligible
+            // repository search fails. Count that partial reply in the bench
+            // and live health without marking ordinary retrieval as degraded.
+            Ok(v) if v["repo_status"] == "unavailable" => {
+                ("degraded", Some("repository_unavailable"))
+            }
             Ok(_) => ("succeeded", None),
             Err(e) => (
                 "failed",

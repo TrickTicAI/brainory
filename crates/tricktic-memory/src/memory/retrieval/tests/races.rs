@@ -657,6 +657,85 @@ async fn post_rerank_corpus_change_refreshes_selection_without_repeat_provider_c
 }
 
 #[tokio::test]
+async fn second_conflict_after_ranking_only_recovers_an_unchanged_offer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for (hook, change_offer) in [(true, false), (false, false), (false, true)] {
+        let mut f = fixture().await;
+        provider(&mut f, false, false).await;
+        let mut second = version(f.record.clone());
+        second.record.id = "mem_second".into();
+        second.record.lineage_id = Uuid::new_v4();
+        second.sources[0].id = "source-second".into();
+        import(&f, vec![second]).await.unwrap();
+        // The first embedding changes model revision; the second attempt
+        // finishes ranking just as its corpus revision advances.
+        let spy = Arc::new(ChangingProvider {
+            pool: f.pool.clone(),
+            binding: f.scope.binding_id,
+            embedding_calls: Default::default(),
+            rerank_calls: Default::default(),
+            config_change: true,
+            always_change: false,
+            fail_embedding: false,
+            fail_rerank: false,
+        });
+        f.retrieval.provider = Some(spy.clone());
+        let f = Arc::new(f);
+        let writer = f.clone();
+        let inserted = Arc::new(AtomicBool::new(false));
+        let change = Arc::new(move |stage| {
+            let f = writer.clone();
+            let inserted = inserted.clone();
+            Box::pin(async move {
+                if change_offer
+                    && stage == timing::Stage::PostRerankAuthorization
+                    && !inserted.swap(true, Ordering::SeqCst)
+                {
+                    let mut third = version(f.record.clone());
+                    third.record.id = "mem_third".into();
+                    third.record.lineage_id = Uuid::new_v4();
+                    third.sources[0].id = "source-third".into();
+                    import(&f, vec![third]).await.unwrap();
+                }
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        });
+        let _clock = timing::test_clock::pause().await;
+        let result = timing::TEST_STAGE
+            .scope(
+                change,
+                f.retrieval.recall(&f.scope, &f.fence, query(), hook),
+            )
+            .await;
+        tokio::time::resume();
+        if change_offer {
+            assert_eq!(result.unwrap_err(), Error::Conflict);
+        } else {
+            let reply = result.unwrap();
+            assert_eq!(reply["semantic_available"], true);
+            assert!(reply["degradation"].is_null());
+            let current: i64 = sqlx::query_scalar(
+                "SELECT snapshot_revision FROM memory_item_store_state WHERE binding_id=$1",
+            )
+            .bind(f.scope.binding_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            assert_eq!(reply["snapshot"]["source_revision"], current);
+        }
+        assert_eq!(spy.embedding_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(spy.rerank_calls.load(Ordering::SeqCst), 1);
+        let attempts: i32 = sqlx::query_scalar(
+            "SELECT (timing->>'attempts')::int FROM memory_recall_observations WHERE binding_id=$1",
+        )
+        .bind(f.scope.binding_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(attempts, 3);
+    }
+}
+
+#[tokio::test]
 async fn snapshot_retry_never_repeats_failed_provider_dispatch() {
     for fail_embedding in [true, false] {
         let mut f = fixture().await;

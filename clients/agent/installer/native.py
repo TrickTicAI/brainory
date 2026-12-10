@@ -11,10 +11,12 @@ from . import agents, agy, builtin, muse
 
 SPECS = [{"event": event, "script": "codex_session_hook.py", "clients": ["codex"]}
          for event in ("SessionStart", "UserPromptSubmit")]
+SPECS.append({"event": "PreToolUse", "script": "memory_search_hint.py", "args": ["--codex"],
+              "timeout": 1, "clients": ["codex"]})
 # Claude Code: briefing and recall, local memory sync, and capture at the end
 # of every turn, at session end and before compaction.
 CLAUDE = {"SessionStart": "memory_session_hook.py", "UserPromptSubmit": "memory_session_hook.py",
-          "PostToolUse": "memory_local_sync_hook.py", "Stop": "memory_capture_hook.py",
+          "PreToolUse": "memory_search_hint.py", "PostToolUse": "memory_local_sync_hook.py", "Stop": "memory_capture_hook.py",
           "SessionEnd": "memory_capture_hook.py", "PreCompact": "memory_capture_hook.py"}
 # Every memory client script ever registered for Claude, including the retired
 # Metrix idle sweep (`--sweep-idle`) and proactive hook, so a switch converges.
@@ -26,7 +28,7 @@ def claude(home, root, mode):
     config = read(path, {})
     updated = copy.deepcopy(config)
     hooks = updated.setdefault("hooks", {})
-    for event in list(CLAUDE) + ["PreToolUse"]:
+    for event in CLAUDE:
         script = CLAUDE.get(event)
         groups = hooks.get(event, [])
         kept = []
@@ -46,7 +48,11 @@ def claude(home, root, mode):
             handler = {"type": "command", "command": shlex.join(["python3", str(root / script)])}
             if script == "memory_session_hook.py":
                 handler["timeout"] = 90  # Two lookup legs, registration and acknowledgement.
-            kept.append({"hooks": [handler]})
+            if event == "PreToolUse":
+                handler["timeout"] = 1
+                kept.append({"matcher": "Grep|Glob|Bash", "hooks": [handler]})
+            else:
+                kept.append({"hooks": [handler]})
         if kept or event in hooks:
             hooks[event] = kept
     # EX-79: Claude's own memory stays off. Removal leaves it off: turning

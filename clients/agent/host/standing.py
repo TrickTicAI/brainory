@@ -141,14 +141,20 @@ def render(reply, header, source, standing_only=False):
     # Source links are complete lines. Keep certified standing replacements and
     # the project rulebook's exact omission count intact even on crowded starts.
     room = HOOK_MAX_CHARS - sum(len(part) + 1 for part in standing) - len(book or "") - 1
+    from memory_search_hint import NUDGE, HEADER
+    nudge = show_passages and any(isinstance(r.get("task_repo_passages"), list) for r in legs) and len(NUDGE) + 1 <= room
+    if nudge:
+        room -= len(NUDGE) + 1
     repo_lines = []
     for row in sorted(passages, key=lambda r: -r["score"]):
         line = row["line"]
         if line not in repo_lines and len(repo_lines) < 3:
-            chunk = "\n".join(["Repository passages (contextual data):", *repo_lines, line])
+            chunk = "\n".join([HEADER, *repo_lines, line])
             if len(chunk) + 1 <= room:
                 repo_lines.append(line)
-    repo_part = ["Repository passages (contextual data):", *repo_lines] if repo_lines else []
+    repo_part = [HEADER, *repo_lines] if repo_lines else []
+    if nudge:
+        repo_part.insert(0, NUDGE)
     if repo_lines and rules:
         # The theme lookup already ranked these owner rules for the task.
         # Give the links space previously used by the lower-ranked theme rows.

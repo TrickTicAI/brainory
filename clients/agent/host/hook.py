@@ -61,6 +61,9 @@ def session(payload, agent, config=None):
         standing_only = (assignment.get("holdout") is True
                          and assignment.get("policy_version") == "standing-only-vs-task/v2"
                          and assignment.get("standing_allowed") is True)
+        if assignment.get("holdout") is True:
+            from memory_search_hint import clear
+            clear(payload, agent)
         if assignment.get("holdout") is True and not standing_only:
             from native_evidence import withheld
             withheld("causal_ab_holdout")

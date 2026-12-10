@@ -85,8 +85,8 @@ async fn integration_bundle_is_pinned_and_service_only() {
     assert_eq!(get(&a, &agent, path).await.0, StatusCode::FORBIDDEN);
     let (status, manifest) = get(&a, &token, path).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(manifest["canonical_bytes"], 486838);
-    assert_eq!(manifest["file_count"], 59);
+    assert_eq!(manifest["canonical_bytes"], 498024);
+    assert_eq!(manifest["file_count"], 60);
     assert_eq!(manifest["client_protocol_version"], 1);
     let digest = manifest["sha256"].as_str().unwrap();
     let (status, bundle) = get(

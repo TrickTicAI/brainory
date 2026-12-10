@@ -46,6 +46,10 @@ pub fn bundle() -> Bundle {
 pub fn files() -> BTreeMap<&'static str, &'static str> {
     BTreeMap::from([
         (
+            "memory_search_hint.py",
+            include_str!("../../../clients/agent/memory_search_hint.py"),
+        ),
+        (
             "native_evidence.py",
             include_str!("../../../clients/agent/native_evidence.py"),
         ),

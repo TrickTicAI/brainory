@@ -148,6 +148,7 @@ def context_query(payload, project=None):
 
 def boundary_query(payload, project=None, agent='unknown'):
     result = _boundary_query(payload, project, agent)
+    payload["_search_hint_classified"] = result[1] != "skip_state_unavailable"
     from native_evidence import classified
     classified(result[1])
     return result
@@ -216,6 +217,8 @@ def _boundary_query(payload, project=None, agent='unknown'):
             state.seek(0)
             json.dump({'version':1,'task':key,'branch':branch_key},state)
             state.truncate(); state.flush(); os.fsync(state.fileno())
+            from memory_search_hint import new_task
+            new_task(payload, agent)
         query, _ = context_query(local,project)
         return query, source
     except (ImportError,OSError,ValueError,TypeError):

@@ -2,6 +2,7 @@
 //! admitted query embedding, use the strongest lexical matches as examples to
 //! search the other sections of promising files locally. No question leaves this search.
 use super::{HashMap, SqliteConnection};
+use futures_util::TryStreamExt;
 
 fn normalized(bytes: &[u8]) -> Option<Vec<f64>> {
     let norm = bytes
@@ -72,49 +73,42 @@ pub(super) async fn blend(
         }
     };
     let mut semantic = vec![];
-    let mut after = 0_i64;
-    loop {
-        // Bounded transport pages also bound per-request process memory.
-        let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
-            "SELECT id,embedding FROM passages
-            WHERE id>? AND embedding IS NOT NULL AND repo IN (SELECT value FROM json_each(?))
-            AND (? IS NULL OR (repo,path) IN (SELECT repo,path FROM passages
-                WHERE id IN (SELECT value FROM json_each(?)))) ORDER BY id LIMIT 512",
-        )
-        .bind(after)
-        .bind(allowed)
-        .bind(candidates.as_deref())
-        .bind(candidates.as_deref())
-        .fetch_all(&mut *db)
-        .await?;
-        let Some(last) = rows.last() else {
-            break;
-        };
-        after = last.0;
-        for (id, bytes) in rows {
-            if bytes.len() != query.len() {
-                continue;
+    // Every allowed vector contributes independently. Sorting is only needed
+    // once, for the final scores below. A single cursor also bounds the rows
+    // in transit without rebuilding SQLite's sorted set for each page.
+    let mut rows = sqlx::query_as::<_, (i64, Vec<u8>)>(
+        "SELECT id,embedding FROM passages
+         WHERE id>0 AND embedding IS NOT NULL AND repo IN (SELECT value FROM json_each(?))
+         AND (? IS NULL OR (repo,path) IN (SELECT repo,path FROM passages
+             WHERE id IN (SELECT value FROM json_each(?))))",
+    )
+    .bind(allowed)
+    .bind(candidates.as_deref())
+    .bind(candidates.as_deref())
+    .fetch(&mut *db);
+    while let Some((id, bytes)) = rows.try_next().await? {
+        if bytes.len() != query.len() {
+            continue;
+        }
+        let (dot, norm) = bytes
+            .iter()
+            .zip(query)
+            .fold((0.0, 0.0), |(d, n), (&b, &q)| {
+                let v = f64::from(b as i8);
+                (d + v * q, n + v * v)
+            });
+        let score = dot / norm.sqrt();
+        if !score.is_finite() {
+            continue;
+        }
+        if candidates.is_none() {
+            if let Some(lexical) = ranks.get_mut(&id) {
+                // Keep lexical evidence even for an orthogonal embedding.
+                *lexical *= (1.0 + score.clamp(0.0, 1.0)) / 2.0;
             }
-            let (dot, norm) = bytes
-                .iter()
-                .zip(query)
-                .fold((0.0, 0.0), |(d, n), (&b, &q)| {
-                    let v = f64::from(b as i8);
-                    (d + v * q, n + v * v)
-                });
-            let score = dot / norm.sqrt();
-            if !score.is_finite() {
-                continue;
-            }
-            if candidates.is_none() {
-                if let Some(lexical) = ranks.get_mut(&id) {
-                    // Keep lexical evidence even for an orthogonal embedding.
-                    *lexical *= (1.0 + score.clamp(0.0, 1.0)) / 2.0;
-                }
-            }
-            if score >= 0.2 {
-                semantic.push((id, score));
-            }
+        }
+        if score >= 0.2 {
+            semantic.push((id, score));
         }
     }
     semantic.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -133,6 +127,38 @@ pub(super) async fn blend(
 mod tests {
     use super::*;
     use sqlx::Connection;
+
+    #[tokio::test]
+    async fn vector_cursor_scores_late_rows_and_breaks_ties_by_id() {
+        let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        // The repository index can return rows in path order. Higher IDs
+        // arrive first within a tie, and the best scores lie beyond row 512.
+        sqlx::raw_sql(
+            "CREATE TABLE passages(id INTEGER PRIMARY KEY, repo TEXT, path TEXT, embedding BLOB);
+             CREATE INDEX passage_files ON passages(repo,path);
+             WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<640)
+             INSERT INTO passages SELECT i,CASE WHEN i%7=0 THEN 'hidden' ELSE 'allowed' END,
+                 printf('%04d',640-i),CASE WHEN i>512 THEN x'7f' ELSE x'80' END FROM n;
+             INSERT INTO passages VALUES(-1,'allowed','first',x'7f');",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        let mut ranks = HashMap::new();
+        blend(&mut db, r#"["allowed"]"#, Some(&[1.0]), &mut ranks)
+            .await
+            .unwrap();
+        let mut ranked: Vec<_> = ranks.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let expected: Vec<_> = (513..=640).filter(|id| id % 7 != 0).take(96).collect();
+        assert_eq!(ranked.len(), expected.len());
+        for ((id, score), (rank, expected_id)) in
+            ranked.into_iter().zip(expected.into_iter().enumerate())
+        {
+            assert_eq!(id, expected_id);
+            assert_eq!(score, 1.0 / (16 + rank) as f64);
+        }
+    }
 
     #[tokio::test]
     async fn real_query_space_can_find_nonlexical_hits_only_in_permitted_repositories() {

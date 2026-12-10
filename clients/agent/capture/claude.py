@@ -13,6 +13,7 @@ def _parse_transcript(path: str, progress: dict | None = None, end_offset: int |
     """Incrementally pull bounded working-set fields from a Claude JSONL."""
     prompts: list[str] = []
     files: list[str] = []
+    reads: list[str] = []
     commands: list[str] = []
     transcript_cwd = None
     skipped_oversize = 0
@@ -97,6 +98,7 @@ def _parse_transcript(path: str, progress: dict | None = None, end_offset: int |
                             inp = block.get("input") or {}
                             if name == "Bash":
                                 cmd = (inp.get("command") or "").strip().splitlines()
+                                remember_read_paths(reads, inp.get("command"), transcript_cwd)
                                 if cmd:
                                     _remember_unique(
                                         commands, cmd[0][:MAX_CMD_LEN]
@@ -105,6 +107,10 @@ def _parse_transcript(path: str, progress: dict | None = None, end_offset: int |
                                         MAX_USAGE_COUNT,
                                         int(progress.get("command_count", 0)) + 1,
                                     )
+                            elif name in {"Read", "NotebookRead"}:
+                                fp = inp.get("file_path") or inp.get("notebook_path")
+                                if isinstance(fp, str) and len(fp) <= MAX_PATH_LEN:
+                                    _remember_unique(reads, os.path.join(transcript_cwd or "", fp))
                             elif name in EDIT_TOOLS:
                                 fp = inp.get("file_path") or inp.get("notebook_path")
                                 if name == "MultiEdit":
@@ -140,7 +146,7 @@ def _parse_transcript(path: str, progress: dict | None = None, end_offset: int |
         progress["rolling_revision"] = hashlib.sha256(b"").hexdigest()[:24]
     return (
         prompts,
-        files,
+        _dedupe(files + reads),
         commands,
         progress.get("assistant_tail", ""),
         progress["message_count"],

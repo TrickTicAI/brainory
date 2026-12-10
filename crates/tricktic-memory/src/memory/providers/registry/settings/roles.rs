@@ -274,16 +274,13 @@ impl Providers {
         if role.capability() != Capability::StructuredGeneration {
             return Ok(lists);
         }
-        let sources: BTreeSet<&'static str> = self
-            .adapters
-            .values()
-            .filter_map(|adapter| adapter.listing())
-            .collect();
-        for source in sources {
-            let Some(key) = self.listing_key(a, book, source).await? else {
+        // The request fetched them before its transaction (`fetch_lists`):
+        // asking a provider here would hold the account's row while it lists.
+        for source in self.listing_sources() {
+            if self.listing_key(a, book, source).await?.is_none() {
                 continue;
-            };
-            let listing = book.account(a.scope.tenant_id, source, &key, false).await;
+            }
+            let listing = book.answered(a.scope.tenant_id, source);
             if matches!(
                 listing.state,
                 catalog::State::Listed | catalog::State::Stale

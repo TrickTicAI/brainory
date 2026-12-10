@@ -72,6 +72,18 @@ impl Providers {
         query: &str,
         limit_ms: u64,
     ) -> Result<Embedding> {
+        self.query_embedding_for_lookup(r, space, query, limit_ms, false)
+            .await
+    }
+
+    pub(in crate::memory) async fn query_embedding_for_lookup(
+        &self,
+        r: &Reference,
+        space: &ModelSpace,
+        query: &str,
+        limit_ms: u64,
+        cache_only: bool,
+    ) -> Result<Embedding> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(limit_ms.min(STAGE_MS));
         if limit_ms == 0 {
             return Err(Error::Timeout);
@@ -99,6 +111,9 @@ impl Providers {
         if let Some(value) = cached {
             // No provider dispatch, reservation or synthetic success receipt.
             return Ok(value);
+        }
+        if cache_only {
+            return Err(Error::Conflict);
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(Error::Timeout);

@@ -179,8 +179,25 @@ runcmd:
             # container is removed. Never stream journals or setup output.
             for name, command in (
                 ('guest-error.log', 'cat /root/memory-rehearsal/last-error.log'),
-                ('guest-journal.log', 'journalctl --no-pager -n 120 -u tricktic-memory -u tricktic-memory-worker -u tricktic-memory-release-db'),
+                ('guest-journal.log', 'journalctl --no-pager -n 600 -u tricktic-memory -u tricktic-memory-worker -u tricktic-memory-release-db'),
                 ('failure.png', 'cat /root/memory-rehearsal/failure.png'),
+                ('guest-worker.log', 'journalctl --no-pager -n 400 -u tricktic-memory-worker'),
+                ('guest-journey.log', 'cat /root/memory-rehearsal/journey.log'),
+                # Who holds what: the disposable guest's database has only invented data.
+                ('guest-db-activity.log', 'docker exec --user postgres tricktic-memory-release-db psql -X -U postgres -d memory'
+                 ' -c "SELECT pid, application_name, state, wait_event_type, wait_event, now()-xact_start AS xact_age,'
+                 ' left(query, 300) AS query FROM pg_stat_activity WHERE datname = \'memory\' ORDER BY xact_start"'
+                 ' -c "SELECT l.pid, l.mode, l.granted, c.relname FROM pg_locks l JOIN pg_class c ON c.oid = l.relation'
+                 ' WHERE c.relname LIKE \'memory_%\' ORDER BY l.granted, l.pid"'
+                 ' -c "SELECT kind, state, reason, attempts, available_at > now() AS later, count(*) FROM memory_jobs GROUP BY 1, 2, 3, 4, 5"'
+                 ' -c "SELECT kind, state, count(*) FROM memory_learning_queue GROUP BY 1, 2"'
+                 ' -c "SELECT status, count(*) FROM memory_write_candidates GROUP BY 1"'
+                 ' -c "SELECT kind, reason, skips FROM memory_job_admission_skips"'
+                 ' -c "SELECT b.scope_type, b.revoked_at IS NOT NULL AS revoked, s.fixture_only, e.model_allowed, e.cloud_allowed, e.revision'
+                 ' FROM memory_facade_bindings b LEFT JOIN memory_item_store_state s ON s.binding_id = b.id'
+                 ' LEFT JOIN memory_job_egress e ON e.binding_id = b.id ORDER BY b.scope_type"'
+                 ' -c "SELECT current_database(), current_setting(\'search_path\')"'
+                 ' -c "SELECT surface, state, count(*) FROM memory_provider_usage GROUP BY 1, 2"'),
             ):
                 try:
                     with (work / name).open('wb') as output:

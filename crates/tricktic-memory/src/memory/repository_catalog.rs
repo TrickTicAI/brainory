@@ -6,6 +6,7 @@ use std::{collections::HashMap, sync::LazyLock};
 pub(super) struct Repository {
     pub project: String,
     pub owner: String,
+    pub checkout: Option<String>,
     #[serde(default)]
     pub aliases: Vec<String>,
     pub embedding_group: Option<String>,

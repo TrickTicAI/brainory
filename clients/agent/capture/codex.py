@@ -101,10 +101,27 @@ def _exploration_command(effort, command):
         effort["read_calls"] = min(MAX_USAGE_COUNT, effort["read_calls"] + 1)
 
 
+# Admit literal code-mode exec calls only. A dynamic workdir cannot safely
+# identify the repository containing a relative path.
+_EXEC_BODY = re.compile(r"\btools\.exec_command\(\s*\{([^{}]*)\}\s*\)", re.S)
+_LITERAL_FIELD = re.compile(r"""(?:^|,)\s*(cmd|workdir)\s*:\s*(["'`])([^\\`"'\n]*)\2\s*(?=,|$)""")
+
+
+def _code_mode_reads(reads, code, cwd):
+    if not isinstance(code, str):
+        return
+    for call in _EXEC_BODY.finditer(code[:8192]):
+        body = call.group(1)
+        fields = {name: value for name, _, value in _LITERAL_FIELD.findall(body)}
+        if "cmd" in fields and ("workdir" in fields or not re.search(r"\bworkdir\b", body)):
+            remember_read_paths(reads, fields["cmd"], fields.get("workdir", cwd))
+
+
 def _parse_codex_rollout(path: str, progress: dict | None = None, end_offset: int | None = None):
     """Incrementally pull bounded working-set fields from a Codex rollout."""
     prompts: list[str] = []
     files: list[str] = []
+    reads: list[str] = []
     commands: list[str] = []
     cwd = None
     skipped_oversize = 0
@@ -201,6 +218,8 @@ def _parse_codex_rollout(path: str, progress: dict | None = None, end_offset: in
                     cmd = _codex_cmd_from_args(name, args)
                     if cmd:
                         _exploration_command(effort, cmd)
+                        details = json.loads(args) if isinstance(args, str) else args or {}
+                        remember_read_paths(reads, details.get("cmd") or details.get("command"), details.get("workdir") or cwd)
                         _remember_unique(commands, cmd)
                         progress["command_count"] = min(
                             MAX_USAGE_COUNT,
@@ -216,6 +235,8 @@ def _parse_codex_rollout(path: str, progress: dict | None = None, end_offset: in
                         )
                 elif etype == "response_item" and payload.get("type") == "custom_tool_call":
                     # apply_patch, directly or from a code-mode cell.
+                    if payload.get("name") in {"exec", "functions.exec"}:
+                        _code_mode_reads(reads, payload.get("input"), cwd)
                     remember_patch(progress, payload.get("input"))
                 elif etype == "response_item" and payload.get("type") == "message":
                     progress["source_schema"] = "codex_rollout_envelope_v2"
@@ -242,6 +263,7 @@ def _parse_codex_rollout(path: str, progress: dict | None = None, end_offset: in
                         _record_tool_call(effort, "exec_command")
                         cmd = _codex_completed_command(item)
                         if cmd:
+                            remember_read_paths(reads, item.get("command"), item.get("cwd") or cwd)
                             _exploration_command(effort, cmd)
                             _remember_unique(commands, cmd)
                             progress["command_count"] = min(
@@ -282,7 +304,7 @@ def _parse_codex_rollout(path: str, progress: dict | None = None, end_offset: in
         progress["source_schema"] = "codex_rollout_unknown"
     return (
         prompts,
-        files,
+        _dedupe(files + reads),
         commands,
         progress.get("assistant_tail", ""),
         progress["message_count"],

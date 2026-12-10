@@ -34,41 +34,20 @@ impl Retrieval {
         }
         let mut access = self.gate(scope, fence).await.ok()?;
         let mut allowed = permitted_repos(&mut access, scope).await.ok()?;
+        if allowed.is_empty() {
+            return None;
+        }
+        let votes = history::for_task(&mut access.tx, scope, &query)
+            .await
+            .ok()?;
         access.commit().await.ok()?;
         if scope.scope_type == "global_user" {
             allowed.retain(|r| Some(r.as_str()) != current);
         }
-        let hits = read_library(&path, scope, &query, None, &allowed)
+        let hits = read_library(&path, scope, &query, None, &allowed, &votes)
             .await
             .ok()??;
-        let mut files = std::collections::HashSet::new();
-        let mut passages = Vec::new();
-        for hit in hits {
-            let (repo, path, section, body, url) = (
-                hit["repo"].as_str()?,
-                hit["path"].as_str()?,
-                hit["section"].as_str()?,
-                hit["text"].as_str()?,
-                hit["url"].as_str()?,
-            );
-            if !files.insert((repo.to_string(), path.to_string())) {
-                continue;
-            }
-            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-            let excerpt = if flat.chars().count() > 175 {
-                format!("{}…", flat.chars().take(174).collect::<String>().trim_end())
-            } else {
-                flat
-            };
-            let line = format!("- [{repo}] {section} — {url} — {excerpt}");
-            if line.chars().count() <= 460 {
-                passages.push(json!({"repo":repo,"revision":hit["revision"],"line":line,"score":hit["score"]}));
-            }
-            if passages.len() == 3 {
-                break;
-            }
-        }
-        Some(passages)
+        Some(displayed(hits))
     }
 
     pub(in crate::memory::retrieval) async fn admit_task_passages(
@@ -83,6 +62,37 @@ impl Retrieval {
         access.commit().await.ok()?;
         Some(rows)
     }
+}
+
+pub(super) fn displayed(hits: Vec<Value>) -> Vec<Value> {
+    let mut files = std::collections::HashSet::new();
+    let mut passages = Vec::new();
+    for hit in hits {
+        let (repo, path, section, body, url) = (
+            hit["repo"].as_str().expect("ranked passage"),
+            hit["path"].as_str().expect("ranked passage"),
+            hit["section"].as_str().expect("ranked passage"),
+            hit["text"].as_str().expect("ranked passage"),
+            hit["url"].as_str().expect("ranked passage"),
+        );
+        if !files.insert((repo.to_string(), path.to_string())) {
+            continue;
+        }
+        let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let excerpt = if flat.chars().count() > 175 {
+            format!("{}…", flat.chars().take(174).collect::<String>().trim_end())
+        } else {
+            flat
+        };
+        let line = format!("- [{repo}] {section} — {url} — {excerpt}");
+        if line.chars().count() <= 460 {
+            passages.push(json!({"repo":repo,"path":path,"revision":hit["revision"],"line":line,"score":hit["score"]}));
+        }
+        if passages.len() == 3 {
+            break;
+        }
+    }
+    passages
 }
 
 /// A composed pack can outlive the index that supplied its excerpts. Refuse

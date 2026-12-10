@@ -1,11 +1,58 @@
 //! What an owner can choose from (EX-32). Writer and Judge choices are the
 //! connected account's own live model list; Search and Ranking choices ship
 //! with the release. Listing a model neither tests nor selects it.
+use super::account::owner;
 use super::*;
 use crate::memory::{providers::catalog, retrieval::models};
+use memory_protocol::memory::Dispatch;
 
 impl Providers {
-    pub(super) async fn catalogs(&self, a: &mut Access, force: bool) -> Result<Value> {
+    /// Every source a live list comes from, once each.
+    pub(super) fn listing_sources(&self) -> std::collections::BTreeSet<&'static str> {
+        self.adapters
+            .values()
+            .filter_map(|adapter| adapter.listing())
+            .collect()
+    }
+    /// Asks the providers for this account's model lists before the request
+    /// opens its transaction (EX-249). Listing can take many seconds, and a
+    /// request's transaction locks the account's state row: every other
+    /// settings request, including the first-run guide's, would wait behind
+    /// it. The request reads the answer with `Book::answered`. A request this
+    /// cannot read for is refused by its own transaction.
+    pub(super) async fn fetch_lists(&self, r: &Dispatch) {
+        let Some(force) = needs_lists(r) else {
+            return;
+        };
+        let Some(book) = &self.catalog else {
+            return;
+        };
+        if force {
+            book.refresh().await;
+        }
+        let Ok(mut a) = self.management(&r.scope, &r.fence, false).await else {
+            return;
+        };
+        if owner(&a).is_err() {
+            return;
+        }
+        let tenant = a.scope.tenant_id;
+        let mut keys = Vec::new();
+        for source in self.listing_sources() {
+            match self.listing_key(&mut a, book, source).await {
+                Ok(Some(key)) => keys.push((source, key)),
+                Ok(None) => {}
+                Err(_) => return,
+            }
+        }
+        if a.commit().await.is_err() {
+            return;
+        }
+        for (source, key) in keys {
+            book.account(tenant, source, &key, force).await;
+        }
+    }
+    pub(super) async fn catalogs(&self, a: &mut Access) -> Result<Value> {
         let mut catalogs = Vec::new();
         for (id, adapter) in self.adapters.iter() {
             let live = adapter
@@ -18,13 +65,12 @@ impl Providers {
                 continue;
             };
             let account = book.credential(source);
-            let key = self.listing_key(a, book, source).await?;
-            let Some(key) = key else {
+            if self.listing_key(a, book, source).await?.is_none() {
                 catalogs.push(json!({"provider":id,"account":account,"source":"account","state":"no_account_key","entries":[],
                     "message":"Connect this account to see the models it offers."}));
                 continue;
-            };
-            let listing = book.account(a.scope.tenant_id, source, &key, force).await;
+            }
+            let listing = book.answered(a.scope.tenant_id, source);
             // The adapter decides what it can run (structured output); the
             // account decides what it may use. A price is not needed.
             let mut entries = Vec::new();
@@ -50,12 +96,10 @@ impl Providers {
             json!({"catalogs":catalogs,"message":"Only explicitly installed provider adapters are available."}),
         )
     }
-    /// Refetches the provider price lists and this account's model lists now.
+    /// The lists `fetch_lists` refetched for this request: the provider price
+    /// lists and this account's model lists.
     pub(super) async fn refresh_catalogs(&self, a: &mut Access) -> Result<Value> {
-        if let Some(book) = &self.catalog {
-            book.refresh().await;
-        }
-        let body = self.catalogs(a, true).await?;
+        let body = self.catalogs(a).await?;
         let refreshed = body["catalogs"]
             .as_array()
             .into_iter()
@@ -108,5 +152,37 @@ impl Providers {
                 "threshold":c.calibration.threshold,"keep_lexical":c.calibration.keep_lexical,"rerank_order":c.calibration.rerank_order});
         }
         Ok(value)
+    }
+}
+
+/// Whether a request shows an account's live model lists, and whether it asks
+/// for them anew: the role pages of Writer and Judge, their drafts, and the
+/// model catalogs.
+fn needs_lists(r: &Dispatch) -> Option<bool> {
+    use memory_protocol::memory::providers::roles::Role;
+    if let Some(path) = r
+        .path
+        .strip_prefix(memory_protocol::memory::settings::PREFIX)
+    {
+        let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        let listed = |key: &str| {
+            Role::from_key(key)
+                .is_some_and(|role| role.capability() == Capability::StructuredGeneration)
+        };
+        return match (r.method.as_str(), segments.as_slice()) {
+            ("GET", ["roles", key]) | ("PUT", ["roles", key, "draft"]) if listed(key) => {
+                Some(false)
+            }
+            _ => None,
+        };
+    }
+    let path = r
+        .path
+        .strip_prefix("/api/v1")
+        .or_else(|| r.path.strip_prefix("/api/memory/v1"))?;
+    match (r.method.as_str(), path) {
+        ("GET", "/settings/model-catalogs") => Some(false),
+        ("POST", "/settings/model-catalogs/refresh") => Some(true),
+        _ => None,
     }
 }

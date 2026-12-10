@@ -2,8 +2,10 @@
 //! A separately authorized global grant can search the owner's shared library.
 use super::*;
 use crate::memory::repository_catalog::{repository, CATALOG};
+mod history;
 mod lexical;
 mod ranking;
+pub(super) mod replay;
 mod semantic;
 mod task;
 use sqlx::{sqlite::SqliteConnectOptions, Connection, Row, SqliteConnection};
@@ -152,17 +154,13 @@ fn vector(embedding: Option<&provider::Embedding>) -> Option<&[f64]> {
 
 async fn search(
     db: &mut SqliteConnection,
-    scope: &Scope,
+    current: &str,
+    global: bool,
     q: &Recall,
     embedding: Option<&provider::Embedding>,
     permitted: &[String],
+    votes: &history::Votes,
 ) -> sqlx::Result<Vec<Value>> {
-    let global = scope.scope_type == "global_user";
-    let current = if global {
-        q.project_context.as_deref().unwrap_or("")
-    } else {
-        &scope.upstream_project_id
-    };
     let (mut repos, text) = selection(&q.query, current, global);
     repos.retain(|repo| permitted.iter().any(|p| p == repo));
     if repos.is_empty() {
@@ -175,6 +173,7 @@ async fn search(
         .collect::<Vec<_>>()
         .join(" OR ");
     let allowed = serde_json::to_string(&repos).expect("string array");
+    let mut baseline = std::collections::HashSet::new();
     let mut ranks = if matches.is_empty() {
         HashMap::new()
     } else {
@@ -202,7 +201,10 @@ async fn search(
             )
         });
         if q.automatic {
-            lexical::task_rank(db, &matches, &allowed, code_question).await?
+            let (scores, original) =
+                lexical::task_rank(db, &matches, &allowed, code_question, votes).await?;
+            baseline = original;
+            scores
         } else {
             lexical::rank(db, &matches, &allowed, code_question).await?
         }
@@ -260,6 +262,9 @@ async fn search(
         }
         output.push((score, id, hit));
     }
+    if votes.values().any(|n| *n >= 2) {
+        ranking::apply_file_use(&mut output, &baseline, votes);
+    }
     output.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     // Several adjacent chunks can inherit the same strong heading. Show the
     // first hit per section before spending more answer slots on that section.
@@ -298,7 +303,14 @@ impl Retrieval {
         let permitted = permitted_repos(&mut a, scope).await?;
         match tokio::time::timeout(
             Duration::from_secs(6),
-            read_library(path, scope, q, embedding, &permitted),
+            read_library(
+                path,
+                scope,
+                q,
+                embedding,
+                &permitted,
+                &history::Votes::new(),
+            ),
         )
         .await
         {
@@ -331,6 +343,7 @@ async fn read_library(
     q: &Recall,
     embedding: Option<&provider::Embedding>,
     permitted: &[String],
+    votes: &history::Votes,
 ) -> sqlx::Result<Option<Vec<Value>>> {
     let options = SqliteConnectOptions::new()
         .filename(path)
@@ -345,7 +358,13 @@ async fn read_library(
     if account != scope.tenant_id.to_string() {
         return Ok(None);
     }
-    let passages = search(&mut tx, scope, q, embedding, permitted).await?;
+    let global = scope.scope_type == "global_user";
+    let current = if global {
+        q.project_context.as_deref().unwrap_or("")
+    } else {
+        &scope.upstream_project_id
+    };
+    let passages = search(&mut tx, current, global, q, embedding, permitted, votes).await?;
     tx.commit().await?;
     Ok(Some(passages))
 }
@@ -396,10 +415,7 @@ mod tests {
 
     #[tokio::test]
     async fn scoped_search_returns_section_body_and_immutable_link() {
-        let f = super::super::tests::empty_fixture_with_pool(
-            crate::db::test_support::test_pool().await.unwrap(),
-        )
-        .await;
+        let votes = history::Votes::new();
         let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
         sqlx::raw_sql("CREATE TABLE heads(repo TEXT,revision TEXT);
           CREATE TABLE passages(id INTEGER PRIMARY KEY,repo TEXT,path TEXT,section TEXT,line INTEGER,body TEXT,embedding BLOB);
@@ -415,21 +431,34 @@ mod tests {
             query: "Where does the ADE reserve a build runner?".into(),
             ..Default::default()
         };
-        assert!(
-            search(&mut db, &f.scope, &q, None, &["example-project".into()])
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        let mut scope = f.scope;
-        scope.scope_type = "global_user".into();
-        assert!(search(&mut db, &scope, &q, None, &[])
+        assert!(search(
+            &mut db,
+            "other",
+            false,
+            &q,
+            None,
+            &["example-project".into()],
+            &votes
+        )
+        .await
+        .unwrap()
+        .is_empty());
+
+        assert!(search(&mut db, "", true, &q, None, &[], &votes)
             .await
             .unwrap()
             .is_empty());
-        let rows = search(&mut db, &scope, &q, None, &["example-project".into()])
-            .await
-            .unwrap();
+        let rows = search(
+            &mut db,
+            "",
+            true,
+            &q,
+            None,
+            &["example-project".into()],
+            &votes,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             rows[0]["url"],
             "https://github.com/trickticai/example-project/blob/abcd/docs/build%20notes.md#L3"
@@ -442,9 +471,17 @@ mod tests {
             query: "ADE reservation receipt".into(),
             ..Default::default()
         };
-        let later = search(&mut db, &scope, &q, None, &["example-project".into()])
-            .await
-            .unwrap();
+        let later = search(
+            &mut db,
+            "",
+            true,
+            &q,
+            None,
+            &["example-project".into()],
+            &votes,
+        )
+        .await
+        .unwrap();
         assert_eq!(later[0]["preceding"], "Reserve a build runner.");
         assert_eq!(later[0]["preceding_line"], 3);
         let task = Recall {
@@ -452,19 +489,29 @@ mod tests {
             automatic: true,
             ..Default::default()
         };
-        let task_hits = search(&mut db, &scope, &task, None, &["example-project".into()])
-            .await
-            .unwrap();
+        let task_hits = search(
+            &mut db,
+            "",
+            true,
+            &task,
+            None,
+            &["example-project".into()],
+            &votes,
+        )
+        .await
+        .unwrap();
         assert_eq!(task_hits[0]["url"], rows[0]["url"]);
         assert!(search(
             &mut db,
-            &scope,
+            "",
+            true,
             &Recall {
                 query: "tropical mangoes".into(),
                 ..task
             },
             None,
-            &["example-project".into()]
+            &["example-project".into()],
+            &votes
         )
         .await
         .unwrap()

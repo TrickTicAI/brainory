@@ -109,6 +109,9 @@ struct Inner {
     refresh: Mutex<Refresh>,
     refreshing: AtomicBool,
     accounts: Mutex<BTreeMap<(Uuid, String), Account>>,
+    /// What the last `account` call answered, for readers that must not wait
+    /// for a provider (EX-249).
+    answered: Mutex<BTreeMap<(Uuid, String), Listing>>,
 }
 /// Process-wide last known lists. Entries are replaced by newer ones and never
 /// expire: a model the provider stopped listing keeps its last price until the
@@ -123,6 +126,7 @@ impl Book {
             refresh: Mutex::default(),
             refreshing: AtomicBool::new(false),
             accounts: Mutex::default(),
+            answered: Mutex::default(),
         }))
     }
     pub fn listed(&self, source: &str, model: &str) -> Option<Listed> {
@@ -210,7 +214,8 @@ impl Book {
             });
         }
     }
-    /// The models one account can use now, reused for `ACCOUNT_CACHE`.
+    /// The models one account can use now, reused for `ACCOUNT_CACHE`. This
+    /// may ask the provider, so no caller holds a database transaction.
     pub async fn account(
         &self,
         tenant: Uuid,
@@ -218,6 +223,31 @@ impl Book {
         key: &Material,
         force: bool,
     ) -> Listing {
+        let listing = self.fetch(tenant, source, key, force).await;
+        let mut answered = self.0.answered.lock().unwrap_or_else(|e| e.into_inner());
+        if answered.len() >= ACCOUNT_CACHE_ENTRIES {
+            answered.clear();
+        }
+        answered.insert((tenant, source.to_owned()), listing.clone());
+        listing
+    }
+    /// The last answer of `account` for this account, without asking the
+    /// provider: a request reads it inside its transaction after fetching the
+    /// list before opening one (EX-249). Unavailable if never fetched.
+    pub fn answered(&self, tenant: Uuid, source: &str) -> Listing {
+        self.0
+            .answered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(tenant, source.to_owned()))
+            .cloned()
+            .unwrap_or(Listing {
+                state: State::Unavailable,
+                models: vec![],
+                listed_at: None,
+            })
+    }
+    async fn fetch(&self, tenant: Uuid, source: &str, key: &Material, force: bool) -> Listing {
         let Some(port) = self.0.sources.get(source) else {
             return Listing {
                 state: State::Unavailable,
