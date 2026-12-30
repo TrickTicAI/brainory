@@ -104,6 +104,9 @@ async fn mem111_feedback_query_paired_work_and_fence_controls() {
     );
     for (count, vectors) in [(632, 613), (1164, 1142)] {
         let (_scratch, f) = corpus(count, vectors).await;
+        // Fresh statistics first: an auto-analyze between samples would
+        // change one query's plan and compare two different plans' work.
+        sqlx::query("ANALYZE").execute(&f.pool).await.unwrap();
         for historical in [false, true] {
             let expected = sql_variant(&f, &before, false, historical).await;
             let actual = sql_variant(&f, &after, false, historical).await;
