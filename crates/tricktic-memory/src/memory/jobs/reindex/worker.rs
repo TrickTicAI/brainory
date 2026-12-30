@@ -52,7 +52,13 @@ impl Handler for Reindex {
             .map_err(commit_error)
     }
     async fn tick(&self) -> usize {
-        let continuous = self.advance_continuous().await.unwrap_or(0);
+        // EX-270: a failed tick is logged by kind; it used to vanish silently.
+        let continuous = self.advance_continuous().await.unwrap_or_else(|error| {
+            if error != Error::Unavailable || self.enabled {
+                tracing::warn!(target: "memory_embedding_continuous", %error, "continuous index tick failed");
+            }
+            0
+        });
         continuous + self.advance_accounts().await.unwrap_or(0)
     }
 }

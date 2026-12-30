@@ -3,7 +3,7 @@ use super::*;
 mod holdout;
 mod mem133;
 
-async fn leg(f: &Fixture, global: bool, actor: Uuid) -> Scope {
+pub(crate) async fn leg(f: &Fixture, global: bool, actor: Uuid) -> Scope {
     let mut s = f.scope.clone();
     s.binding_id = Uuid::new_v4();
     s.actor_id = actor;
@@ -59,6 +59,50 @@ async fn parallel_asked_admits_origin_before_global_and_rechecks_session() {
     ));
     q.session_id = Some(session);
     Retrieval::attach_event(&mut a, &q, false).await.unwrap();
+}
+
+#[tokio::test]
+async fn parallel_automatic_admits_global_first_and_its_output_is_confirmed() {
+    let f = empty_fixture().await;
+    let g = leg(&f, true, Uuid::new_v4()).await;
+    let session = Uuid::new_v4();
+    let begin = |action: &str, automatic: bool, legs: i32, standing: bool| {
+        let body = json!({"action":action,"event_id":Uuid::new_v4(),"expected_legs":legs,
+            "automatic":automatic,"standing_only":standing,"session_id":session});
+        f.retrieval.event(&f.scope, &f.fence, body)
+    };
+    for (action, automatic, legs, standing) in [
+        ("begin_parallel_automatic", false, 2, false),
+        ("begin_parallel_automatic", true, 1, false),
+        ("begin_parallel_asked", true, 2, false),
+        ("begin_parallel_asked", false, 2, true),
+    ] {
+        assert!(begin(action, automatic, legs, standing).await.is_err());
+    }
+    for standing in [false, true] {
+        let v = begin("begin_parallel_automatic", true, 2, standing)
+            .await
+            .unwrap();
+        assert_eq!(v["parallel_automatic"], true);
+        assert!(v["parallel_asked"].is_null());
+        let c: Composition =
+            serde_json::from_value(json!({"event_id":v["event_id"],"ticket":v["ticket"]})).unwrap();
+        let own = |s: Uuid| Recall {
+            standing_only: standing,
+            ..request(&c, s)
+        };
+        // Global memory arrives first; the project's own session still binds it.
+        receipt(&f, &g, &own(Uuid::new_v4()), false).await;
+        let mut a = f.retrieval.gate(&f.scope, &f.fence).await.unwrap();
+        assert!(Retrieval::attach_event(&mut a, &own(Uuid::new_v4()), true)
+            .await
+            .is_err());
+        drop(a);
+        assert!(acknowledge(&f, &c).await.is_err(), "one lookup is missing");
+        receipt(&f, &f.scope, &own(session), false).await;
+        acknowledge(&f, &c).await.unwrap();
+    }
+    assert_eq!(health(&f).await["output_acknowledged"], 2);
 }
 
 async fn begin(f: &Fixture, client: Uuid) -> Composition {
@@ -314,3 +358,187 @@ async fn actual_recall_links_receipt_and_observation_without_changing_selection(
 }
 
 mod windows;
+
+#[tokio::test]
+async fn exact_scoped_item_confirmation_is_atomic_and_fenced() {
+    let f = empty_fixture().await;
+    let g = leg(&f, true, Uuid::new_v4()).await;
+    let insight = crate::memory::insight::Insight::new(f.store.clone());
+    let c = begin(&f, Uuid::new_v4()).await;
+    receipt(&f, &f.scope, &request(&c, Uuid::new_v4()), false).await;
+    receipt(&f, &g, &request(&c, Uuid::new_v4()), false).await;
+    let selected = json!([{"id":"mem_example","revision":2,"section":"theme"}]);
+    let global: Uuid = sqlx::query_scalar(
+        "UPDATE memory_retrieval_receipts SET selection=$1 WHERE binding_id=$2 RETURNING id",
+    )
+    .bind(&selected)
+    .bind(g.binding_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let project: Uuid =
+        sqlx::query_scalar("SELECT id FROM memory_retrieval_receipts WHERE binding_id=$1")
+            .bind(f.scope.binding_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    let claim = json!({"action":"acknowledge_output","event_id":c.event_id,"ticket":c.ticket,
+        "outputs":[{"leg":"project","receipt_id":project,"emitted":[]},
+            {"leg":"global_user","receipt_id":global,"emitted":selected}]});
+    for (pointer, value) in [
+        ("/outputs/1/receipt_id", json!(project)),
+        ("/outputs/1/leg", json!("project")),
+        ("/outputs/1/emitted/0/revision", json!(3)),
+        ("/outputs/1/emitted/0/id", json!("mem_other")),
+        ("/outputs/1/emitted/0/section", json!("task")),
+        ("/outputs/1/emitted", json!([selected[0], selected[0]])),
+        ("/outputs", json!([claim["outputs"][0]])),
+    ] {
+        let mut invalid = claim.clone();
+        *invalid.pointer_mut(pointer).unwrap() = value;
+        assert!(f
+            .retrieval
+            .event(&f.scope, &f.fence, invalid)
+            .await
+            .is_err());
+    }
+    let before = insight.scoreboard(&f.scope, &f.fence, None).await.unwrap();
+    assert_eq!(before["automatic_briefing"]["unknown_receipts"], 2);
+    assert_eq!(before["automatic_briefing"]["unknown_items"], 1);
+    assert_eq!(before["automatic_briefing"]["omitted"], 0);
+    assert!(before["automatic_briefing"]["rating_coverage"].is_null());
+    f.retrieval
+        .event(&f.scope, &f.fence, claim.clone())
+        .await
+        .unwrap();
+    let mut changed = claim.clone();
+    changed["outputs"][1]["emitted"] = json!([]);
+    assert!(matches!(
+        f.retrieval.event(&f.scope, &f.fence, changed).await,
+        Err(Error::Conflict)
+    ));
+    let after = insight.scoreboard(&f.scope, &f.fence, None).await.unwrap();
+    assert_eq!(after["automatic_briefing"]["shown"], 1);
+    assert_eq!(after["automatic_briefing"]["confirmed_empty"], 1);
+    assert_eq!(after["automatic_briefing"]["unknown_outcomes"], 1);
+    assert_eq!(health(&f).await["acknowledged_nonempty_boundaries"], 1);
+    sqlx::query("UPDATE memory_retrieval_receipts SET invalidated=true,selection=NULL WHERE id=$1")
+        .bind(global)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(f.retrieval.event(&f.scope, &f.fence, claim).await.is_err());
+    let erased = insight.scoreboard(&f.scope, &f.fence, None).await.unwrap();
+    assert_eq!(erased["automatic_briefing"]["shown"], 0);
+    assert_eq!(health(&f).await["acknowledged_nonempty_boundaries"], 0);
+}
+
+#[tokio::test]
+async fn acknowledged_rule_cuts_record_positions_and_reasons_not_credit() {
+    let f = empty_fixture().await;
+    let g = leg(&f, true, Uuid::new_v4()).await;
+    let c = begin(&f, Uuid::new_v4()).await;
+    receipt(&f, &f.scope, &request(&c, Uuid::new_v4()), false).await;
+    receipt(&f, &g, &request(&c, Uuid::new_v4()), false).await;
+    let selected = json!([{"id":"mem_first","revision":1,"section":"theme"},
+                        {"id":"mem_second","revision":1,"section":"theme"}]);
+    let global: Uuid = sqlx::query_scalar(
+        "UPDATE memory_retrieval_receipts SET selection=$1 WHERE binding_id=$2 RETURNING id",
+    )
+    .bind(&selected)
+    .bind(g.binding_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let project: Uuid =
+        sqlx::query_scalar("SELECT id FROM memory_retrieval_receipts WHERE binding_id=$1")
+            .bind(f.scope.binding_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    let claim = json!({"action":"acknowledge_output","event_id":c.event_id,"ticket":c.ticket,
+        "outputs":[{"leg":"project","receipt_id":project,"emitted":[]},
+        {"leg":"global_user","receipt_id":global,"emitted":[],"before_presentation":[selected[0]]}]});
+    let mut invalid = claim.clone();
+    invalid["outputs"][1]["before_presentation"][0]["revision"] = json!(2);
+    assert!(f
+        .retrieval
+        .event(&f.scope, &f.fence, invalid)
+        .await
+        .is_err());
+    f.retrieval.event(&f.scope, &f.fence, claim).await.unwrap();
+    let (positions,reasons):(Vec<i32>,Value)=sqlx::query_as("SELECT emitted_positions,delivery_accounting->'rule_drops' FROM memory_retrieval_receipts WHERE id=$1").bind(global).fetch_one(&f.pool).await.unwrap();
+    assert!(positions.is_empty());
+    assert_eq!(
+        reasons,
+        json!([{"position":1,"reason":"presentation"},{"position":2,"reason":"briefing_budget"}])
+    );
+}
+
+/// One task start whose project lookup selected the fixture's memory, ready to
+/// acknowledge: its receipt and the claim.
+async fn shown(f: &Fixture, session: Uuid) -> (Uuid, Value) {
+    let v = f
+        .retrieval
+        .event(
+            &f.scope,
+            &f.fence,
+            json!({"action":"begin","event_id":Uuid::new_v4(),"automatic":true,"expected_legs":1}),
+        )
+        .await
+        .unwrap();
+    let c: Composition =
+        serde_json::from_value(json!({"event_id":v["event_id"],"ticket":v["ticket"]})).unwrap();
+    receipt(f, &f.scope, &request(&c, session), false).await;
+    let items = json!([{"id":f.record.id,"revision":f.record.revision,"section":"task"}]);
+    let found: Uuid = sqlx::query_scalar("UPDATE memory_retrieval_receipts SET selection=$1,learning_allowed=true WHERE composition_id=$2 RETURNING id")
+        .bind(&items).bind(c.event_id).fetch_one(&f.pool).await.unwrap();
+    let claim = json!({"action":"acknowledge_output","event_id":c.event_id,"ticket":c.ticket,
+        "outputs":[{"leg":"project","receipt_id":found,"emitted":items}]});
+    (found, claim)
+}
+
+#[tokio::test]
+async fn a_confirmation_commits_without_any_repeat_record() {
+    // EX-293: storing a repeat read 30 days of receipts inside this
+    // transaction, outlasted the client's four seconds and rolled one in five
+    // confirmations back. Its own database, because this test moves a table.
+    let (pool, _scratch) = crate::db::scratch::ScratchDatabase::migrated("confirmation").await;
+    let mut f = empty_fixture_with_pool(pool).await;
+    import(&f, vec![version(f.record.clone())]).await.unwrap();
+    sqlx::query("UPDATE memory_item_store_state SET mode='learn',policy_epochs=ARRAY[2,1,1] WHERE binding_id=$1")
+        .bind(f.scope.binding_id).execute(&f.pool).await.unwrap();
+    f.fence.mode = Mode::Learn;
+    f.fence.policy_epochs = vec![2, 1, 1];
+    // Two sessions are shown the same memory. Without its table, a confirmation
+    // that reads or writes feedback fails at once instead of only being slow.
+    sqlx::query("ALTER TABLE memory_feedback RENAME TO memory_feedback_moved")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let (receipt, claim) = shown(&f, Uuid::new_v4()).await;
+        // The second acknowledgement of each pair is the client's retry.
+        for _ in 0..2 {
+            let reply = f
+                .retrieval
+                .event(&f.scope, &f.fence, claim.clone())
+                .await
+                .unwrap();
+            assert_eq!(reply["acknowledged"], true);
+        }
+        let positions: Option<Vec<i32>> = sqlx::query_scalar(
+            "SELECT emitted_positions FROM memory_retrieval_receipts WHERE id=$1",
+        )
+        .bind(receipt)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(positions, Some(vec![1]));
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM memory_feedback_moved")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+}

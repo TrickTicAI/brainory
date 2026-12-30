@@ -1,26 +1,26 @@
 //! EX-184: owner rules by theme, from the store (EX-174 made the prototype).
 //!
-//! An owner rule is a current global memory with owner-preference
+//! Global rules are current global memories with owner-preference
 //! applicability. Each rule carries one or more themes (kinds of work) from
 //! the owner's fixed list, stored beside the memory and keyed by its lineage
 //! (`memory_rule_tags`), so a correction keeps them. A rule is tagged by the
 //! save path when its vector is written, or by an owner-reviewed backfill.
 //!
-//! At a task start the task text is compared with the themes, not with the
-//! rules: the closest themes select the rules that may apply, the reranker
-//! orders those rules against the task, and those above a low floor are
-//! delivered within the rules' own allowance. Rules that apply to every task
-//! reach a task start only through an owner-reviewed section, which is a
-//! standing instruction delivered by the standing brief. Everything here is
-//! off until the owner turns on `memory_rule_settings.enabled`.
+//! The global theme lookup runs alongside ordinary recall when enabled.
+//! Task boundaries also rank scoped corrections from the authorized pool,
+//! reusing search scores before the task-memory floor and item cap. The two
+//! sources share a receipt per scope. Standing instructions and accepted
+//! every-task sections remain exclusive to the standing brief.
 use super::*;
 use std::collections::BTreeSet;
 
+mod corrections;
 mod data;
 mod deliver;
 #[cfg(test)]
 mod tests;
 
+pub(super) use corrections::rank as rank_corrections;
 pub(super) use data::add_to_receipt;
 pub use data::Setting;
 pub(in crate::memory) use data::{setting as data_setting, vocabulary as data_vocabulary};
@@ -38,7 +38,8 @@ pub const MAX_RULES: usize = 12;
 pub const MAX_BYTES: usize = 8000;
 /// At most this many reranker calls per task start or theme recall; a call
 /// ranks `CHUNK` rules. Rules beyond `MAX_RANKED` are cut by their vector's
-/// closeness to the task before ranking.
+/// closeness to the task before ranking. `rerank-3-lite` ranks only the closest
+/// `rerank::LITE_OWNER_RULES` at a task start (EX-310).
 pub const MAX_RERANK_CALLS: usize = 4;
 pub const CHUNK: usize = crate::memory::providers::rerank::DEFAULT_CANDIDATES;
 pub const MAX_RANKED: usize = CHUNK * MAX_RERANK_CALLS;
@@ -48,10 +49,9 @@ pub const MAX_RANKED: usize = CHUNK * MAX_RERANK_CALLS;
 pub const FLOOR: f64 = 0.30;
 pub const MAX_THEMES: usize = 24;
 pub const MAX_THEME_DESCRIPTION: usize = 400;
-/// EX-203: with no reranker scores, at most this many rules of the task's
-/// themes, the closest in meaning to the task and at least this close.
+/// Bound lexical fallback when ranking or embeddings are unavailable.
 pub const FALLBACK_RULES: usize = 5;
-pub const FALLBACK_CLOSENESS: f64 = 0.45;
+pub use corrections::LEXICAL_FLOOR;
 /// Benchmark only: a private file that gets one line per eligible task start
 /// with the theme closeness and the reranker order (ids and scores, no text).
 const DIAGNOSIS_ENV: &str = "TRICKTIC_RULE_DIAGNOSIS";
@@ -129,10 +129,24 @@ pub fn choose(
     reserved: usize,
     line: impl Fn(&str) -> Option<String>,
 ) -> Vec<(String, String)> {
+    let ranked = ordered_scores(scores)
+        .into_iter()
+        .filter(|(_, score)| score.is_finite() && *score >= floor)
+        .map(|(id, _)| id);
+    fit(ranked, MAX_RULES, allowance, reserved, line)
+}
+
+fn fit(
+    ranked: impl Iterator<Item = String>,
+    limit: usize,
+    allowance: usize,
+    reserved: usize,
+    line: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![];
     let mut used = reserved;
-    for (id, score) in ordered_scores(scores) {
-        if out.len() >= MAX_RULES || score < floor {
+    for id in ranked {
+        if out.len() >= limit {
             break;
         }
         if out.iter().any(|(seen, _)| *seen == id) {

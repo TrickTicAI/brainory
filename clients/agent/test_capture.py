@@ -306,4 +306,23 @@ class EntrypointTests(Fixture):
         with patch("capture.collector.guard",side_effect=AssertionError("unknown source read")):
             self.assertEqual(self.run_hook(),"offline")
 
+
+class OwnerInputBoundary(Fixture):
+    def test_ade_checkpoint_and_final_exclude_the_question_without_replaying_the_prefix(self):
+        from test_capture_excerpts import ASK, HEADER, ROOT
+        self.assertEqual(self.run_hook(), "uncertain")
+        self.append(HEADER)
+        self.append("Check the index.")
+        self.append(ASK + "Proceed? " + ROOT)
+        self.assertEqual(self.run_hook(), "captured")
+        offset = self.path.stat().st_size
+        self.append("Use the second index.")
+        self.payload["hook_event_name"] = "SessionEnd"
+        self.assertEqual(self.run_hook(), "captured")
+        checkpoint, final = self.server.delivered.values()
+        self.assertEqual(checkpoint["summary"], "Earlier user: Check the index.")
+        self.assertEqual(final["start"], offset)
+        self.assertEqual(final["summary"], checkpoint["summary"] + "\nEarlier user: Use the second index.")
+
+
 if __name__=="__main__":unittest.main()

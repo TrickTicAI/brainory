@@ -11,6 +11,10 @@ struct CachedRanking<T> {
 }
 #[derive(Default)]
 struct AttemptCache {
+    /// The caller delivers later and asks for what the selection rests on.
+    keep: bool,
+    kept: Option<store::Kept>,
+    corrections: Vec<Ranked>,
     retryable: bool,
     ranked_corpus_change: bool,
     cached_rank_only: bool,
@@ -49,7 +53,19 @@ impl Retrieval {
     ) -> Result<Value> {
         // The shared service dispatcher also serves settings on small thread stacks.
         // Keep the retrieval state machine off every caller's stack.
-        Box::pin(self.run_recall(scope, fence, q, hook, purpose)).await
+        Box::pin(self.run_recall(scope, fence, q, hook, purpose, None)).await
+    }
+    /// A recall that also hands out what it rests on. `kept` stays empty when the
+    /// reply came from the cache.
+    pub(in crate::memory) async fn recall_kept(
+        &self,
+        scope: &Scope,
+        fence: &Fence,
+        q: Recall,
+        hook: bool,
+        kept: Option<&mut Option<store::Kept>>,
+    ) -> Result<Value> {
+        Box::pin(self.run_recall(scope, fence, q, hook, Purpose::Recall, kept)).await
     }
 
     async fn run_recall(
@@ -59,6 +75,7 @@ impl Retrieval {
         q: Recall,
         hook: bool,
         purpose: Purpose,
+        kept: Option<&mut Option<store::Kept>>,
     ) -> Result<Value> {
         validate(scope, &q)?;
         if q.standing_only && !hook {
@@ -112,6 +129,7 @@ impl Retrieval {
             } else {
                 None
             };
+            let mut corrections = Vec::new();
             let timed = tokio::time::timeout_at(
                 started + Duration::from_millis(lookup_ms(hook) - 100 + extra),
                 async {
@@ -127,6 +145,7 @@ impl Retrieval {
                     }
                     let mut reuse = AttemptCache {
                         library,
+                        keep: kept.is_some(),
                         chooser_extra_ms: extra,
                         ..Default::default()
                     };
@@ -159,6 +178,10 @@ impl Retrieval {
                         }
                         attempt += 1;
                     };
+                    corrections = reuse.corrections;
+                    if let Some(kept) = kept {
+                        *kept = reuse.kept;
+                    }
                     if let Some(path) = &reuse.library {
                         if reply["causal_ab_holdout"] != true {
                             let embedding = reuse.embedding.as_ref().map(|(_, _, e)| e);
@@ -174,15 +197,27 @@ impl Retrieval {
             .await;
             let deadline_exhausted = timed.is_err();
             let result = timed.unwrap_or(Err(Error::Timeout));
-            Ok::<_, Error>((observation, result, deadline_exhausted))
+            Ok::<_, Error>((observation, result, deadline_exhausted, corrections))
         });
         // Boxed: the two futures together are past a debug build's thread stack.
         let ordinary = async {
             let ((captured, timing), rules) = tokio::join!(Box::pin(lookup), Box::pin(rules));
-            let (observation, mut result, deadline_exhausted) = captured?;
+            let (observation, mut result, deadline_exhausted, corrections) = captured?;
+            let rules = rules.filter(|_| {
+                result
+                    .as_ref()
+                    .is_ok_and(|r| r["causal_ab_holdout"] != true)
+            });
             if let (Ok(reply), Some(pending)) = (result.as_mut(), rules) {
-                reply["rules_brief"] =
-                    Box::pin(self.rules_finish(scope, fence, pending, reply)).await;
+                reply["rules_brief"] = Box::pin(self.rules_finish(
+                    scope,
+                    fence,
+                    &rules_query,
+                    pending,
+                    reply,
+                    &corrections,
+                ))
+                .await;
             }
             if let Ok(reply) = result.as_mut() {
                 self.attach_project_rulebook(scope, fence, &rules_query, hook, purpose, reply)
@@ -241,14 +276,12 @@ impl Retrieval {
         let stable_selection =
             std::mem::take(&mut reuse.retryable) && matches!(purpose, Purpose::Recall);
         reuse.ranked_corpus_change = false;
+        reuse.kept = None;
         timing::attempt();
         let snapshot_started = tokio::time::Instant::now();
         timing::checkpoint(Stage::Authorization).await;
-        let mut a = timing::measure(
-            timing::Detail::EngineAdmission,
-            self.query_gate(scope, fence, &q, hook, purpose),
-        )
-        .await?;
+        let mut a =
+            timing::measure(timing::Detail::EngineAdmission, self.gate(scope, fence)).await?;
         let (space, allowed, cloud, config) = self.config(&mut a).await?;
         #[cfg(test)]
         profile.mark("authorization_configuration");
@@ -258,6 +291,7 @@ impl Retrieval {
                 || crate::memory::quality::causal_ab::suppress(&mut a, q.session_id).await?)
         {
             let result = SelectionResult {
+                corrections: vec![],
                 selected: vec![],
                 omitted: vec![],
                 semantic: false,
@@ -266,6 +300,7 @@ impl Retrieval {
                 automatic_gate: None,
                 deliberate_evidence: None,
                 jev: None,
+                searched: None,
                 snapshot: Snapshot {
                     scope: scope.clone(),
                     query_digest: super::replay::query_digest(&q)?,
@@ -283,6 +318,7 @@ impl Retrieval {
         }
         if let Some(reason) = automatic::skip_reason(&q, hook) {
             let result = SelectionResult {
+                corrections: vec![],
                 selected: vec![],
                 omitted: vec![],
                 semantic: false,
@@ -293,6 +329,7 @@ impl Retrieval {
                     "considered":0,"accepted":0})),
                 deliberate_evidence: None,
                 jev: None,
+                searched: None,
                 snapshot: Snapshot {
                     scope: scope.clone(),
                     query_digest: super::replay::query_digest(&q)?,
@@ -337,8 +374,9 @@ impl Retrieval {
             Self::cache_key(scope, fence, &q, snapshot, config, &space)?
         );
         if reuse.library.is_none() && !jev_active && !matches!(purpose, Purpose::Evaluation) {
-            if let Some(cached) = Self::cached(&mut a, &key).await? {
+            if let Some(mut cached) = Self::cached(&mut a, &key).await? {
                 timing::cache(false, true);
+                reuse.corrections = std::mem::take(&mut cached.corrections);
                 return self.deliver(a, &q, cached, true, hook, purpose).await;
             }
         }
@@ -453,7 +491,7 @@ impl Retrieval {
         profile.mark("query_embedding");
         timing::checkpoint(Stage::Readmission).await;
         let mut a = if stable_selection {
-            self.query_gate(scope, fence, &q, hook, purpose).await?
+            self.gate(scope, fence).await?
         } else {
             self.selection_gate(scope, fence).await?
         };
@@ -492,9 +530,22 @@ impl Retrieval {
         if stable_selection {
             a.recheck().await?;
         } else {
-            a = self
-                .selection_finish(a, scope, fence, &q, hook, purpose, &mut reuse.retryable)
-                .await?;
+            a = self.selection_finish(a, scope, fence).await?;
+        }
+        // A write in this project moved the number. That alone repeats nothing:
+        // only a change of a candidate or a new correction does (EX-295).
+        let mut basis = store::Basis {
+            snapshot,
+            searched: snapshot,
+            vector: embedding.clone(),
+            ranked: None,
+        };
+        if !self
+            .carries(&mut a, &q, purpose, &records, &mut basis)
+            .await?
+        {
+            reuse.retryable = true;
+            return Err(Error::Conflict);
         }
         if self.config(&mut a).await? != (space.clone(), allowed, cloud, config) {
             reuse.retryable = true;
@@ -608,8 +659,10 @@ impl Retrieval {
                     .select(scope, fence, &q, &attempt.settings, &attempt.ids, deadline)
                     .await;
                 attempt.finish(outcome);
-                a = self.query_gate(scope, fence, &q, hook, purpose).await?;
-                if a.snapshot != snapshot
+                a = self.gate(scope, fence).await?;
+                if !self
+                    .carries(&mut a, &q, purpose, &records, &mut basis)
+                    .await?
                     || self.config(&mut a).await? != (space.clone(), allowed, cloud, config)
                     || crate::memory::providers::jev::Selector::settings(&mut a)
                         .await
@@ -748,7 +801,7 @@ impl Retrieval {
                     outcome
                 });
                 timing::checkpoint(Stage::PostRerankAuthorization).await;
-                a = self.query_gate(scope, fence, &q, hook, purpose).await?;
+                a = self.gate(scope, fence).await?;
                 reply
             };
             if let Ok(value) = &reply {
@@ -757,14 +810,15 @@ impl Retrieval {
                     config,
                     value: value.clone(),
                 });
+                // A reply without scores leaves the order as it was.
+                basis.ranked = (value.report["applied"] == true).then(|| value.clone());
             }
-            let corpus_changed = a.snapshot != snapshot;
+            let corpus_changed = !self
+                .carries(&mut a, &q, purpose, &records, &mut basis)
+                .await?;
             let model_changed =
                 self.config(&mut a).await? != (space.clone(), allowed, cloud, config);
             let refresh_needed = corpus_changed || model_changed;
-            if corpus_changed {
-                timing::transition(timing::Change::Corpus, snapshot_started);
-            }
             if model_changed {
                 timing::transition(timing::Change::Model, snapshot_started);
             }
@@ -884,7 +938,7 @@ impl Retrieval {
                 .await
                 .inspect_err(|_| timing::timeout());
                 timing::checkpoint(Stage::PostRerankAuthorization).await;
-                a = self.query_gate(scope, fence, &q, hook, purpose).await?;
+                a = self.gate(scope, fence).await?;
                 reply
             };
             if let Ok(Ok(values)) = &reply {
@@ -896,13 +950,12 @@ impl Retrieval {
                     });
                 }
             }
-            let corpus_changed = a.snapshot != snapshot;
+            let corpus_changed = !self
+                .carries(&mut a, &q, purpose, &records, &mut basis)
+                .await?;
             let model_changed =
                 self.config(&mut a).await? != (space.clone(), allowed, cloud, config);
             let refresh_needed = corpus_changed || model_changed;
-            if corpus_changed {
-                timing::transition(timing::Change::Corpus, snapshot_started);
-            }
             if model_changed {
                 timing::transition(timing::Change::Model, snapshot_started);
             }
@@ -1307,8 +1360,37 @@ impl Retrieval {
                 }
                 rejected.extend(capped);
             }
-            // EX-185 (d): the owner's chooser picks among the floor's candidates.
             let mut rule = automatic::RULE;
+            // Fill only spare places after the normal cap. The owner chooser and
+            // the bounded selector retain exclusive control of their offers.
+            if let Some(point) = calibrated_threshold.filter(|_| {
+                scope.scope_type == "project"
+                    && automatic::trigger(&q, hook) == Some("task_boundary")
+                    && reranker == automatic::Reranker::Scored
+                    && !chooser_on
+                    && !jev_active
+            }) {
+                rule = automatic::agreement::RULE;
+                let original = kept.len();
+                automatic::agreement::fill(&mut kept, &mut rejected, &floor_only, point as f32);
+                if kept.len() > original {
+                    let remaining = rejected
+                        .iter()
+                        .filter(|s| floor_only.contains(&s.id))
+                        .count();
+                    if remaining == 0 {
+                        reasons.remove("fixed_floor");
+                    } else {
+                        reasons.insert("fixed_floor".into(), json!(remaining));
+                    }
+                    if let Some(trace) = candidate_trace.as_mut() {
+                        for s in &kept[original..] {
+                            trace.automatic(s, None);
+                        }
+                    }
+                }
+            }
+            // EX-185 (d): the owner's chooser picks among the floor's candidates.
             let mut chooser_report = Value::Null;
             if chooser_on && !floor_only.is_empty() {
                 let mut offered: Vec<Ranked> = kept
@@ -1340,8 +1422,10 @@ impl Retrieval {
                             Box::pin(self.choose(scope, fence, &q, &ids, cloud, deadline)).await;
                         reuse.chooser = Some((ids.clone(), choice.clone()));
                         // Off/erasure during the call wins: re-admit before delivery.
-                        a = self.query_gate(scope, fence, &q, hook, purpose).await?;
-                        if a.snapshot != snapshot
+                        a = self.gate(scope, fence).await?;
+                        if !self
+                            .carries(&mut a, &q, purpose, &records, &mut basis)
+                            .await?
                             || self.config(&mut a).await? != (space.clone(), allowed, cloud, config)
                         {
                             reuse.retryable = true;
@@ -1400,6 +1484,8 @@ impl Retrieval {
                 "chooser":chooser_report,
                 "rule":rule,"reranker":reranker.label(),"floors":[automatic::FIXED_FLOORS.0,automatic::FIXED_FLOORS.1],
                 "reranked_floors":automatic::reranked_floors(calibrated_threshold.map(|v| v as f32)),
+                "project_strong_agreement":calibrated_threshold.map(|point| json!({
+                    "similarity":automatic::FALLBACK_SIMILARITY,"floor":point as f32*automatic::STRONG_AGREEMENT})),
                 "max_items":if reranker == automatic::Reranker::Failed {automatic::FALLBACK_ITEMS} else {automatic::MAX_ITEMS},
                 "fallback":(reranker == automatic::Reranker::Failed).then(|| json!({"rule":automatic::FALLBACK_RULE,
                     "similarity":[automatic::FALLBACK_SIMILARITY,automatic::FALLBACK_GLOBAL_SIMILARITY],
@@ -1478,7 +1564,17 @@ impl Retrieval {
                 .await
                 .map_err(|_| Error::Conflict)?;
         }
-        let result = SelectionResult {
+        let corrections = if matches!(purpose, Purpose::Recall)
+            && automatic::trigger(&q, hook) == Some("task_boundary")
+            && jev_attempt.is_none()
+            && !chooser_on
+        {
+            rules::rank_corrections(scope, &q, &all_scores, &records, &superseded)
+        } else {
+            vec![]
+        };
+        let mut result = SelectionResult {
+            corrections,
             jev: jev_attempt.map(|a| a.report),
             selected,
             omitted,
@@ -1487,11 +1583,12 @@ impl Retrieval {
             semantic: embedding.is_some(),
             degradation,
             reranking,
+            searched: (basis.searched != basis.snapshot).then_some(basis.searched),
             snapshot: Snapshot {
                 scope: scope.clone(),
                 query_digest: super::replay::query_digest(&q)?,
                 configuration_revision: config,
-                source_revision: snapshot,
+                source_revision: basis.snapshot,
                 build: BUILD.into(),
                 model_space: space,
                 policy: fence.clone(),
@@ -1503,6 +1600,8 @@ impl Retrieval {
             && !jev_active
             && !matches!(purpose, Purpose::Evaluation)
             && !reuse.transient_failure
+            // The key names the new snapshot, whose new memories it never saw.
+            && basis.searched == basis.snapshot
         {
             timing::checkpoint(Stage::CacheWrite).await;
             Self::cache(&mut a, &key, &result).await?;
@@ -1511,6 +1610,12 @@ impl Retrieval {
         let delivery_started = tokio::time::Instant::now();
         #[cfg(test)]
         profile.mark("selection_cache_write");
+        reuse.corrections = std::mem::take(&mut result.corrections);
+        reuse.kept = reuse.keep.then(|| store::Kept {
+            q: q.clone(),
+            records: records.clone(),
+            basis: basis.clone(),
+        });
         let delivered = self.deliver(a, &q, result, false, hook, purpose).await;
         #[cfg(test)]
         {

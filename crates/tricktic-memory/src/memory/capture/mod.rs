@@ -2,7 +2,7 @@
 //! Capture produces episodic evidence; it never promotes narration or feedback.
 use crate::memory::{
     domain::Observation,
-    store::items::{Error, ItemStore, Result},
+    store::items::{once_more_after_deadlock, Error, ItemStore, Result},
 };
 use memory_protocol::{
     memory::{capture::*, Fence, Mode, Scope},
@@ -77,10 +77,13 @@ impl Capture {
         source: AttestedSource,
     ) -> Result<Uuid> {
         attested::validate_source(scope, &source)?;
-        let mut a = self.store.access(scope, fence, "remember", false).await?;
-        let id = attested::register_admitted(&mut a, source).await?;
-        a.commit().await?;
-        Ok(id)
+        once_more_after_deadlock(|| async {
+            let mut a = self.store.access(scope, fence, "remember", false).await?;
+            let id = attested::register_admitted(&mut a, source.clone()).await?;
+            a.commit().await?;
+            Ok(id)
+        })
+        .await
     }
     /// EX-08: a session whose memories apply to the whole binding (project or
     /// global) rather than to one workspace, as Metrix capture did. For a

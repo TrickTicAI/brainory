@@ -15,8 +15,8 @@ mod assignments;
 mod background;
 mod backup;
 mod budget;
-#[cfg(test)]
 pub(in crate::memory) use budget::admission_lock;
+pub(super) use budget::{refusal, serialize};
 mod choices;
 pub mod defaults;
 pub mod family;
@@ -26,7 +26,10 @@ mod policy;
 mod query;
 mod query_cache;
 mod runtime;
+#[cfg(test)]
+pub(super) use runtime::capacity_pause;
 mod settings;
+mod slots;
 pub mod tape;
 #[cfg(test)]
 mod tests;
@@ -98,6 +101,7 @@ impl From<crate::memory::store::items::Error> for Error {
 pub struct Providers {
     pub(in crate::memory::providers) repository_batches: bool,
     query_cache: Arc<std::sync::Mutex<query_cache::QueryCache>>,
+    slots: slots::Slots,
     context: RuntimeAuthority,
     pub(in crate::memory::providers) enabled: bool,
     pub(in crate::memory::providers) pool: PgPool,
@@ -143,6 +147,7 @@ impl Providers {
         Self {
             repository_batches: false,
             query_cache: Arc::new(std::sync::Mutex::new(query_cache::QueryCache::default())),
+            slots: slots::Slots::default(),
             enabled: context.enabled(),
             store: context.store(),
             pool: context.pool().clone(),

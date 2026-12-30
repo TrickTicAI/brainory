@@ -3,7 +3,9 @@
 !.env.example
 .local/
 .codex/
-.claude/
+.claude/*
+!.claude/settings.json
+!.claude/ade-cloud/
 .gemini/
 __pycache__/
 *.py[cod]

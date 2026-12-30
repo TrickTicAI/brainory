@@ -66,14 +66,15 @@ pub(super) fn prepare_rulebook(q: &ComposeRequest, direct: &mut Value) -> bool {
         .filter(|i| i.get("standing").is_some())
         .cloned()
         .collect();
-    for item in direct["project_rulebook"]["items"]
+    for (item, line) in direct["project_rulebook"]["items"]
         .as_array()
         .into_iter()
         .flatten()
+        .zip(book.lines().skip(1))
     {
         rows.push(
             json!({"id":item["id"],"revision":item["revision"],"record_kind":"item",
-            "project_rule":true,"recall_id": direct["recall_id"]}),
+            "project_rule":true,"injection_text":line,"recall_id": direct["recall_id"]}),
         );
     }
     direct["items"] = json!(rows);

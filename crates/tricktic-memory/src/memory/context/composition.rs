@@ -1,6 +1,6 @@
+use super::kept::Kept;
 use super::reference::reference_input;
 use super::*;
-use crate::memory::retrieval::Purpose;
 use hmac::{Hmac, Mac};
 use memory_protocol::memory::retrieval::{Budget, Recall};
 use sha2::Sha256;
@@ -12,9 +12,11 @@ impl Context {
         key: &str,
         q: ComposeRequest,
     ) -> Result<TaskContextPack> {
-        self.compose_with_transport_gate(s, f, key, q, false).await
+        self.compose_with_transport_gate(s, f, key, q, false, &mut None)
+            .await
     }
 
+    #[cfg(test)]
     pub(super) async fn compose_for_transport(
         &self,
         s: &Scope,
@@ -22,7 +24,20 @@ impl Context {
         key: &str,
         q: ComposeRequest,
     ) -> Result<TaskContextPack> {
-        self.compose_with_transport_gate(s, f, key, q, true).await
+        self.compose_kept(s, f, key, q, &mut None).await
+    }
+
+    /// `kept` tells the reply's own gate what the new pack rests on.
+    pub(super) async fn compose_kept(
+        &self,
+        s: &Scope,
+        f: &Fence,
+        key: &str,
+        q: ComposeRequest,
+        kept: &mut Option<Kept>,
+    ) -> Result<TaskContextPack> {
+        self.compose_with_transport_gate(s, f, key, q, true, kept)
+            .await
     }
 
     async fn compose_with_transport_gate(
@@ -32,6 +47,7 @@ impl Context {
         key: &str,
         q: ComposeRequest,
         defer_reply: bool,
+        kept: &mut Option<Kept>,
     ) -> Result<TaskContextPack> {
         integrated::validate(&q)?;
         if q.recall_composition.is_some() {
@@ -43,10 +59,10 @@ impl Context {
                 Box::pin(async {
                     let mut retry = false;
                     let first = self
-                        .compose_once(s, f, key, q.clone(), &mut retry, defer_reply)
+                        .compose_once(s, f, key, q.clone(), &mut retry, defer_reply, kept)
                         .await;
                     if retry && matches!(first, Err(Error::Conflict)) {
-                        self.compose_once(s, f, key, q, &mut false, defer_reply)
+                        self.compose_once(s, f, key, q, &mut false, defer_reply, kept)
                             .await
                     } else {
                         first
@@ -57,13 +73,14 @@ impl Context {
             .unwrap_or(Err(Error::Unavailable));
         }
         let first =
-            Box::pin(self.compose_once(s, f, key, q.clone(), &mut false, defer_reply)).await;
+            Box::pin(self.compose_once(s, f, key, q.clone(), &mut false, defer_reply, kept)).await;
         if matches!(first, Err(Error::Conflict)) {
-            Box::pin(self.compose_once(s, f, key, q, &mut false, defer_reply)).await
+            Box::pin(self.compose_once(s, f, key, q, &mut false, defer_reply, kept)).await
         } else {
             first
         }
     }
+    #[allow(clippy::too_many_arguments)]
     async fn compose_once(
         &self,
         s: &Scope,
@@ -72,7 +89,9 @@ impl Context {
         mut q: ComposeRequest,
         retry: &mut bool,
         defer_reply: bool,
+        kept: &mut Option<Kept>,
     ) -> Result<TaskContextPack> {
+        *kept = None;
         let started = tokio::time::Instant::now();
         // Legacy omitted repository maps explicitly to the authenticated binding.
         if q.repository.is_empty() {
@@ -140,6 +159,7 @@ impl Context {
         let mut query = q.subject.retrieval_text();
         let mut legacy = vec![];
         let mut history = vec![];
+        let adapted = adapter.as_ref().map(|(_, r)| r.clone());
         if let Some((v, r)) = adapter {
             query = v.query;
             legacy = v.external_references;
@@ -148,6 +168,7 @@ impl Context {
             refs.push(r);
         }
         let reference::ReferenceInput {
+            published,
             snapshot: reference_snapshot,
             source: reference_source,
             mut candidates,
@@ -171,9 +192,14 @@ impl Context {
         }
         candidates.append(&mut history);
         a.commit().await?;
+        kept::point("recall").await;
+        let mut rests_on = None;
+        // Only a plain briefing: a recall compares neither standing rules nor what
+        // a researcher finds, by a search or by following a relation.
+        let plain = q.recall_composition.is_none() && q.bounded_recall.is_none();
         let mut recall = self
             .retrieval
-            .recall_for(
+            .recall_kept(
                 s,
                 f,
                 Recall {
@@ -206,7 +232,7 @@ impl Context {
                     ..Default::default()
                 },
                 q.recall_composition.is_some(),
-                Purpose::Recall,
+                plain.then_some(&mut rests_on),
             )
             .await?;
         let direct_ms = started.elapsed().as_millis() as u64;
@@ -226,6 +252,7 @@ impl Context {
             self.bounded_contribution(s, f, &q, &query, &recall, allowance)
                 .await?
         };
+        kept::point("pack").await;
         let mut a = self.gate(s, f).await?;
         // Automatic task packs never run direct/JEV/research for a holdout.
         // Updated hooks use the separate standing-only recall instead.
@@ -239,14 +266,28 @@ impl Context {
         // each researcher search's in order (EX-158: a search that re-selects a
         // record another session recalled advanced the snapshot and discarded
         // the completed research). Any other change before selection, between
-        // stages or after the last commit still invalidates this composition.
+        // stages or after the last commit still invalidates this composition,
+        // unless it is a plain briefing and what it rests on is unchanged.
         let mut chained = recall["snapshot"]["source_revision"].as_i64() == Some(snapshot);
         let mut committed = recall["committed_source_revision"].as_i64();
         for (selected, advanced) in &bounded.revisions {
             chained &= *selected == committed;
             committed = *advanced;
         }
-        if !chained || committed != Some(a.snapshot) {
+        if let Some(recall) = rests_on {
+            *kept = Some(Kept {
+                request: q.clone(),
+                published,
+                adapted,
+                recall,
+            });
+        }
+        let moved = !chained || committed != Some(a.snapshot);
+        let still = match kept.as_mut() {
+            Some(kept) if moved => self.still(&mut a, kept).await?,
+            _ => false,
+        };
+        if moved && !still {
             *retry = recall["jev_selector"].is_null();
             return Err(Error::Conflict);
         }
@@ -268,6 +309,7 @@ impl Context {
         // Concurrent same-key composers may both await retrieval. Converge on
         // the first committed exact pack while holding the binding policy lock.
         if let Some(pack) = sources::replay_pack(&mut a, key, &digest).await? {
+            *kept = None; // It rests on another recall.
             a.commit().await?;
             return Ok(pack);
         }
@@ -305,17 +347,23 @@ impl Context {
             }
         }
         let mut experiential = vec![];
-        for item in recall["items"].as_array_mut().ok_or(Error::Invalid)? {
+        let items = recall["items"].as_array_mut().ok_or(Error::Invalid)?;
+        let delivered: Vec<&str> = items
+            .iter()
+            .filter(|item| item["record_kind"] == "item")
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        let stored = sources::stored(&mut a, &delivered).await?;
+        for item in items {
             if item["record_kind"] != "item" {
                 continue;
             }
             let id = item["id"].as_str().ok_or(Error::Invalid)?.to_owned();
-            let row = a.stored(&id).await?;
-            let incarnations:Vec<Uuid>=sqlx::query_scalar("SELECT incarnation_id FROM memory_item_sources WHERE tenant_id=$1 AND item_id=$2 AND payload IS NOT NULL ORDER BY id").bind(s.tenant_id).bind(&id).fetch_all(&mut *a.tx).await?;
+            let (row, incarnations) = stored.get(&id).ok_or(Error::NotFound)?;
             if incarnations.is_empty() {
                 return Err(Error::Unavailable);
             }
-            for incarnation in incarnations {
+            for incarnation in incarnations.iter().copied() {
                 refs.push(SourceRef {
                     family: "items".into(),
                     id: id.clone(),

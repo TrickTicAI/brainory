@@ -28,7 +28,7 @@ HINTS={"request_timeout":". The lookup exceeded its time limit. Retrying may hel
        "provider_unavailable":". The search provider is unavailable. Retrying may help.",
        "rate_limited":". Wait a little before retrying.",
        "internal":". Memory encountered an internal error. Retrying may help.",
-       "memory_not_shown":". Use memory_item_id and recall_id from the same briefing or recall row; that memory was never shown to this caller in that recall.",
+       "memory_not_shown":". This memory was never shown to this caller in that recall. Send the same mark again with the recall_id that did: in a recall result, the one on the memory's own row; in a briefing, the one in the heading above the memory. Where that heading names two, take the one for the label on the memory's line, [project] or [global].",
        "unsupported":". This memory service does not accept it from sessions outside the ADE yet.",
        "scope_denied":". Name a scope as {\"type\": \"project\", \"id\": \"<repository>\"} or {\"type\": \"global_user\"}."}
 # A change is not a lookup: say what is known about it (EX-160).

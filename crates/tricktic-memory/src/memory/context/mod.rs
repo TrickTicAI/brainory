@@ -19,6 +19,7 @@ mod delivery;
 pub mod family;
 mod http;
 mod integrated;
+mod kept;
 mod reference;
 mod sources;
 pub(in crate::memory) mod standing;

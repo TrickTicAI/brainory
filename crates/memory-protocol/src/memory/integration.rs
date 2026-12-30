@@ -119,7 +119,7 @@ pub struct Observation {
     pub source_sequence: i64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttestedSource {
     pub session_id: Uuid,
@@ -133,7 +133,7 @@ pub struct AttestedSource {
     pub internal: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttestedWorkspace {
     pub root: String,

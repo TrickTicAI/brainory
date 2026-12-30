@@ -69,6 +69,7 @@ elif op == "rm":
         self.env.pop("GITHUB_ACTIONS", None)
         self.env.pop("TRICKTIC_TEST_DATABASE_HOST", None)  # set by the clean-container runner
         self.env.pop("TRICKTIC_TEST_TMPFS_SIZE", None)  # sized explicitly per test
+        self.env.pop("TRICKTIC_TEST_STORE", None)
 
     def run_bootstrap(self, *args, timeout=15):
         result = subprocess.run([sys.executable, str(SCRIPT), *args], env=self.env,
@@ -121,6 +122,33 @@ elif op == "rm":
         self.assertEqual(create[create.index("--tmpfs") + 1], "/var/lib/postgresql:rw,size=9g")
         self.assertEqual(create[create.index("--memory") + 1], "11g")
         self.assertEqual(create[create.index("--memory-swap") + 1], "11g")
+
+    def test_the_store_is_on_the_disk_only_when_asked_and_goes_with_its_container(self):
+        for place, in_memory in ((None, True), ("memory", True), ("disk", False)):
+            if place:
+                self.env["TRICKTIC_TEST_STORE"] = place
+            result, entries = self.run_bootstrap("--", sys.executable, "-c", "pass")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            create = [entry["argv"] for entry in entries if entry["argv"][0] == "run"][-1]
+            self.assertEqual("--tmpfs" in create, in_memory)
+            self.assertFalse({"--volume", "-v", "--mount"} & set(create))
+            self.assertEqual(entries[-1]["argv"][:3], ["rm", "--force", "--volumes"])
+        self.env["TRICKTIC_TEST_STORE"] = "disk"
+        with_budget = self.run_bootstrap("--scratch-budget", "50", "--", sys.executable, "-c", "pass")[0]
+        self.assertNotEqual(with_budget.returncode, 0)
+        self.assertIn("--scratch-budget", with_budget.stderr)
+        self.env["TRICKTIC_TEST_STORE"] = "/home"
+        self.assertNotEqual(self.run_bootstrap("--", sys.executable, "-c", "pass")[0].returncode, 0)
+
+    def test_statement_counters_load_only_when_asked(self):
+        counters = "shared_preload_libraries=pg_stat_statements"
+        for asked in (None, "1"):
+            if asked:
+                self.env["TRICKTIC_TEST_STATEMENTS"] = asked
+            result, entries = self.run_bootstrap("--", sys.executable, "-c", "pass")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            create = [entry["argv"] for entry in entries if entry["argv"][0] == "run"][-1]
+            self.assertEqual(counters in create, bool(asked))
 
     def test_malformed_scratch_store_size_creates_no_container(self):
         self.env["TRICKTIC_TEST_TMPFS_SIZE"] = "9g; rm"

@@ -14,6 +14,13 @@ pub(super) fn response(input: &Value, value: &Value) -> Result<()> {
 }
 impl Providers {
     pub(in crate::memory) async fn rerank_current(&self, r: &Reference) -> Result<()> {
+        self.rerank_current_in(&self.pool, r).await
+    }
+    pub(in crate::memory::providers::registry) async fn rerank_current_in(
+        &self,
+        db: impl sqlx::PgExecutor<'_>,
+        r: &Reference,
+    ) -> Result<()> {
         if !matches!(r.purpose, Purpose::Recall | Purpose::Replay) || r.fence.mode == Mode::Off {
             return Err(Error::Denied);
         }
@@ -67,7 +74,7 @@ impl Providers {
         .bind(self.context.fixture())
         .bind(r.scope.tenant_id)
         .bind(serde_json::to_value(&r.sources)?)
-        .fetch_one(&self.pool)
+        .fetch_one(db)
         .await?;
         if !live {
             return Err(Error::Cancelled);
@@ -136,8 +143,8 @@ impl Providers {
             )
             .await?;
         }
-        a.commit().await?;
-        self.rerank_current(r).await?;
+        a.release().await?;
+        // `invoke` starts with `rerank_current`.
         self.invoke(
             &Permit {
                 reference: r,

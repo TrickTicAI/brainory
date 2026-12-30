@@ -63,7 +63,28 @@ pub struct Endpoint {
     pub region: String,
     pub placement: Placement,
 }
+/// Provider-reported quantities, kept separately from dollar cost. Only numeric
+/// fields cross the transport boundary. Missing usage stays unknown.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct BilledTokens {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_creation: Option<CacheCreation>,
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct CacheCreation {
+    pub ephemeral_5m_input_tokens: u64,
+    pub ephemeral_1h_input_tokens: u64,
+}
+
 pub struct Reply {
+    pub billed_tokens: Option<BilledTokens>,
     pub value: Value,
     pub observed_model: String,
     pub observed_revision: String,

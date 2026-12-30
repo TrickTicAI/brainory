@@ -1,6 +1,6 @@
 //! EX-15: local memory-file sync through a host credential, against a
 //! disposable serving process, for one account's project and global bindings.
-use super::host_tests::{account, call, host_credential};
+use super::host_tests::{account, call, host_credential, signing_in};
 use super::*;
 use crate::memory::domain::Applicability;
 use crate::memory::runtime_authority::RuntimeAuthority;
@@ -414,4 +414,31 @@ async fn host_hook_cli_and_metrix_queue_sync_local_memory_files() {
 
     server.abort();
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// EX-295: its sign-in shares one connection too. What is read at the first step
+/// holds for this one request; the next one is refused.
+#[tokio::test]
+async fn a_withdrawal_between_two_steps_of_a_local_sync_sign_in_is_noticed() {
+    let pool = crate::db::test_support::test_pool().await.unwrap();
+    let serving = Authority::with_context(RuntimeAuthority::serving(pool.clone()));
+    for (what, sql, during) in [
+        ("local sync", "UPDATE memory_host_credentials SET local_sync_authorized_at=NULL WHERE id=$1 AND $2::uuid IS NOT NULL", 200),
+        ("approval", "UPDATE memory_host_credentials SET approved_at=NULL WHERE id=$1 AND $2::uuid IS NOT NULL", 200),
+        ("grant", "UPDATE memory_facade_grants SET revoked_at=clock_timestamp() WHERE id IN (SELECT grant_id FROM memory_host_grants WHERE host_credential_id=$1) AND binding_id=$2", 403),
+    ] {
+        for at in ["credential", "owner", "link"] {
+            let mine = account(&pool).await;
+            let (id, token) = host_credential(&pool, mine.tenant, "current").await;
+            authorize(&pool, id).await;
+            let scope = format!("project:{}", mine.project_id);
+            let roots = || async {
+                let path = "/api/memory/v1/host/local-sync/roots";
+                call(&serving, "GET", path, &token, Some(&scope), None).await.0.as_u16()
+            };
+            assert_eq!(roots().await, 200);
+            let seen = signing_in(&pool, (id, mine.project), at, sql, roots()).await;
+            assert_eq!((seen, roots().await), (during, 403), "{what} at {at}");
+        }
+    }
 }

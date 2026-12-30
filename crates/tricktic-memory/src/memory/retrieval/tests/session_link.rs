@@ -37,6 +37,10 @@ async fn marks_after_startup_hook_and_mcp_recall_reach_deliberate_use() {
             .await.unwrap();
         let recalled = &reply.body["result"]["structuredContent"]["recall"];
         assert_eq!(recalled["items"][0]["recall_id"], recalled["recall_id"]);
+        if hook {
+            sqlx::query("UPDATE memory_retrieval_receipts SET confirmed_at=now(),emitted_positions=ARRAY[1] WHERE id=$1::uuid")
+        .bind(recalled["recall_id"].as_str().unwrap()).execute(&f.pool).await.unwrap();
+        }
         assert_eq!(
             inputs().await["live_quality"]["daily"]["deliberate_use"]
                 ["sessions_with_deliberate_use"],
@@ -131,6 +135,10 @@ async fn recall_sessions_survive_hook_mcp_and_feed_scorecard() {
         let row: (Option<Uuid>, bool, i32) = sqlx::query_as("SELECT session_id,hook,jsonb_array_length(selection) FROM memory_retrieval_receipts WHERE id=$1")
             .bind(id).fetch_one(&f.pool).await.unwrap();
         assert_eq!(row, (Some(session), index == 0, 1));
+        if row.1 {
+            sqlx::query("UPDATE memory_retrieval_receipts SET confirmed_at=now(),emitted_positions=ARRAY[1] WHERE id=$1")
+                .bind(id).execute(&f.pool).await.unwrap();
+        }
     }
     let unlinked = f
         .retrieval

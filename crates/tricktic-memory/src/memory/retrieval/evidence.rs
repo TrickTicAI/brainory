@@ -148,6 +148,15 @@ fn declares_correction(r: &Record) -> bool {
     })
 }
 
+/// Can this memory suppress another one by what it says?
+pub(super) fn corrects(r: &Record) -> bool {
+    // Text alone cannot acquire authority to suppress another fact.
+    ["owner", "trusted_system"].contains(&r.source_authority.as_str())
+        && r.review_status == "approved"
+        && r.instruction_risk == "none"
+        && declares_correction(r)
+}
+
 /// A statement explicitly recording a correction is kept with its provenance.
 /// Competing same-authority statements sharing its topic are withheld, not
 /// relabeled, archived or promoted. No new truth is inferred from graph edges.
@@ -160,14 +169,7 @@ pub(super) fn superseded(
         let Some((new, _)) = records.iter().find(|(r, _)| r.id == s.id) else {
             continue;
         };
-        // Text alone cannot acquire authority to suppress another fact.
-        if !["owner", "trusted_system"].contains(&new.source_authority.as_str())
-            || new.review_status != "approved"
-            || new.instruction_risk != "none"
-        {
-            continue;
-        }
-        if !declares_correction(new) {
+        if !corrects(new) {
             continue;
         }
         let text = content(new).to_lowercase();

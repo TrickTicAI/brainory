@@ -33,13 +33,25 @@ interface HealthComponents {
   review_queue?: { status: string; pending?: number; overdue?: number; oldest_pending_at?: string | null; slo_days?: number }
   pipeline?: { status: string; queued_jobs?: number; running_jobs?: number; failed_jobs_in_window?: number; failure_window_hours?: number; learning_waiting?: number }
   quality?: { status: string; active_alarms?: number }
+  providers?: { status: string; refusing?: Refusal[]; note?: string }
 }
+/** A paid search provider that refuses calls, in the service's own words (crates/…/memory/health/refusals.rs). */
+export interface Refusal { provider: string; since: string; what: string; why: string; then: string }
 export interface HomeHealth {
   state: string
   checked_at: string | null
   reasons: { code: string; component: string; observed_at?: string | null; message?: string }[]
   components: HealthComponents
   silence?: { window_hours: number; injections_in_window: number; activity_in_window: number }
+}
+
+/** Which provider, for which step, since when, what it means and what to do. */
+function refusalWords(refusing: Refusal[], note = '') {
+  const names = [...new Set(refusing.map((r) => r.provider))]
+  return {
+    title: names.length ? `${names.join(' and ')} ${names.length > 1 ? 'refuse' : 'refuses'} search calls` : 'A paid provider refuses search calls',
+    words: [...refusing.map((r) => `${r.what}. This began ${new Date(r.since).toLocaleString()}: ${r.why}. ${r.then}`), note].join(' ').trim(),
+  }
 }
 
 /** What each health reason means and where it is fixed, in plain words. */
@@ -56,6 +68,8 @@ export function reasonWords(code: string, health?: HomeHealth): { title: string;
       return { title: `${c?.review_queue?.overdue ?? 'Some'} memories waited too long for review`, words: `Over ${c?.review_queue?.slo_days ?? 7} days in the queue.`, fix: 'review', action: 'Review now' }
     case 'memory_jobs_failed':
       return { title: `${c?.pipeline?.failed_jobs_in_window ?? 'Some'} background jobs failed`, words: `In the last ${c?.pipeline?.failure_window_hours ?? 6} hours. Nothing is lost; they can run again.`, fix: 'health', action: 'Open Health' }
+    case 'memory_provider_refused':
+      return { ...refusalWords(c?.providers?.refusing ?? [], c?.providers?.note), fix: 'setup', action: 'Open Models' }
     case 'memory_quality_alarm':
       return { title: 'A quality alarm is on', words: 'Memory quality dropped below its guard.', fix: 'health', action: 'Open Quality' }
     default:

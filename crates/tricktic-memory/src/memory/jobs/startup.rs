@@ -7,7 +7,7 @@ pub(super) mod runner;
 pub use learning::{learning_registry, learning_registry_with_context};
 pub use profile::{
     configured_registry, configured_registry_with_context, connect_learning, connect_learning_with,
-    repository_custody,
+    repository_custody, search_only_providers,
 };
 pub async fn connect(database_url: &str) -> Result<Worker> {
     connect_with(database_url, false).await

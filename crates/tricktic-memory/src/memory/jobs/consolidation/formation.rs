@@ -119,6 +119,20 @@ pub(in crate::memory) fn related(a: &Record, b: &Record) -> bool {
         ) && reconcile::similarity(&a.content, &b.content) >= 0.92))
 }
 
+/// What happened to the evidence of a fact a live memory already states.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::memory) enum Reinforced {
+    /// Every source is attached to the memory (or already was).
+    Attached,
+    /// EX-290: the memory has no room left for these sources. Nothing was
+    /// written, and trying again gives the same answer, so the caller settles
+    /// the fact and records that its sources were not attached.
+    SourceLimit,
+}
+/// Recorded when an equivalent fact is settled without attaching its sources.
+pub(in crate::memory) const SOURCE_LIMIT: &str = "equivalent_source_limit";
+
 /// Reuse an existing item ID; attach corroboration, not another fact version.
 /// Source rows and derivations keep the evidence visible and in erasure closure.
 pub(in crate::memory) async fn reinforce(
@@ -127,7 +141,8 @@ pub(in crate::memory) async fn reinforce(
     target: &Record,
     sources: &[Source],
     parents: &[Uuid],
-) -> jobs::Result<()> {
+) -> jobs::Result<Reinforced> {
+    // Locks the memory, so concurrent proposals count its sources in turn.
     let current = write::current_target(
         tx,
         r,
@@ -158,14 +173,15 @@ pub(in crate::memory) async fn reinforce(
         .iter()
         .filter(|s| !existing.contains(&s.incarnation_id))
         .collect::<Vec<_>>();
-    if existing.len() + additions.len() > 200 {
-        return Err(jobs::Error::Backpressure);
+    if !additions.is_empty() && existing.len() + additions.len() > write::MAX_SOURCES {
+        return Ok(Reinforced::SourceLimit);
     }
     for s in additions {
         sqlx::query("INSERT INTO memory_item_sources(tenant_id,item_id,id,incarnation_id,payload) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
             .bind(r.scope.tenant_id).bind(&target.id).bind(&s.id).bind(s.incarnation_id).bind(json!(s)).execute(&mut **tx).await?;
     }
-    write::derive(tx, r.scope.tenant_id, target.lineage_id, parents).await
+    write::derive(tx, r.scope.tenant_id, target.lineage_id, parents).await?;
+    Ok(Reinforced::Attached)
 }
 
 /// Bounded pages, current applicability, and the same erasure/revocation filter

@@ -265,11 +265,7 @@ impl Retrieval {
             .as_str()
             .and_then(|v| v.parse().ok())
             .ok_or(Error::Invalid)?;
-        if fence.mode == Mode::Learn
-            && !scope.read_only
-            && !fence.paused
-            && !super::rules::add_to_receipt(&mut a, receipt, &items).await?
-        {
+        if !super::rules::add_to_receipt(&mut a, receipt, &items, "rulebook").await? {
             return Ok(None);
         }
         a.commit().await?;
@@ -287,7 +283,7 @@ impl Retrieval {
         q: &Recall,
         purpose: Purpose,
     ) -> Result<Value> {
-        let mut a = self.query_gate(scope, fence, q, false, purpose).await?;
+        let mut a = self.gate(scope, fence).await?;
         let mut rules = if enabled(&mut a).await? {
             read(&mut a, q).await?
         } else {
@@ -306,6 +302,7 @@ impl Retrieval {
             policy: fence.clone(),
         };
         let selection = SelectionResult {
+            corrections: vec![],
             selected: rules
                 .into_iter()
                 .map(|r| Ranked {
@@ -326,6 +323,7 @@ impl Retrieval {
             automatic_gate: None,
             deliberate_evidence: None,
             jev: None,
+            searched: None,
             snapshot,
         };
         self.deliver(a, q, selection, false, false, purpose).await

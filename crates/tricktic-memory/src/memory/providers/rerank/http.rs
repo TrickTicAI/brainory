@@ -177,50 +177,53 @@ use adapters::Adapter;
 #[async_trait::async_trait]
 impl Adapter for RerankAdapter {
     fn catalog(&self) -> Vec<adapters::CatalogEntry> {
-        let (model, revision, endpoint, region, placement) = if let Some(c) = &self.tei {
+        let (models, endpoint, region, placement) = if let Some(c) = &self.tei {
             (
-                c.model.as_str(),
-                c.revision.as_str(),
+                vec![(c.model.as_str(), c.revision.as_str())],
                 c.endpoint.as_str(),
                 c.region.as_str(),
                 c.placement,
             )
         } else if self.openrouter {
             (
-                OPENROUTER_MODEL,
-                OPENROUTER_REVISION,
+                vec![
+                    (OPENROUTER_MODEL, OPENROUTER_REVISION),
+                    (OPENROUTER_LITE_MODEL, OPENROUTER_LITE_REVISION),
+                ],
                 OPENROUTER_ENDPOINT,
                 REGION,
                 Placement::Cloud,
             )
         } else {
             (
-                VOYAGE_MODEL,
-                VOYAGE_REVISION,
+                vec![(VOYAGE_MODEL, VOYAGE_REVISION)],
                 ENDPOINT,
                 REGION,
                 Placement::Cloud,
             )
         };
-        vec![adapters::CatalogEntry {
-            model: model.into(),
-            revision: revision.into(),
-            catalog_revision: CATALOG.into(),
-            capability: Capability::Rerank,
-            allowed_parameters: vec![],
-            endpoints: vec![adapters::Endpoint {
-                url: self
-                    .test_endpoint
-                    .clone()
-                    .unwrap_or_else(|| endpoint.into()),
-                region: region.into(),
-                placement: if self.test_endpoint.is_some() {
-                    Placement::SelfHosted
-                } else {
-                    placement
-                },
-            }],
-        }]
+        models
+            .into_iter()
+            .map(|(model, revision)| adapters::CatalogEntry {
+                model: model.into(),
+                revision: revision.into(),
+                catalog_revision: CATALOG.into(),
+                capability: Capability::Rerank,
+                allowed_parameters: vec![],
+                endpoints: vec![adapters::Endpoint {
+                    url: self
+                        .test_endpoint
+                        .clone()
+                        .unwrap_or_else(|| endpoint.into()),
+                    region: region.into(),
+                    placement: if self.test_endpoint.is_some() {
+                        Placement::SelfHosted
+                    } else {
+                        placement
+                    },
+                }],
+            })
+            .collect()
     }
     fn synthetic_probe(&self, _: &Model) -> Value {
         json!({"query":"Synthetic connection check",

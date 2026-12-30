@@ -83,6 +83,10 @@ pub fn implicit_score(title: &str, summary: &str, content: &str, evidence: &str)
     }
 }
 
+/// Why an observation has no judge request although grading is on: another grade
+/// covers the memory. `quality/missing_grades.sql` reads this reason.
+const NOT_DUE: &str = "grade_not_due";
+
 pub(in crate::memory) async fn handoff(
     a: &mut Access,
     handoff: Uuid,
@@ -122,13 +126,70 @@ pub(in crate::memory) async fn handoff(
     let observed: i64 = sqlx::query_scalar("SELECT count(*) FROM memory_feedback q JOIN memory_capture_handoffs h ON h.id=q.handoff_id JOIN memory_capture_sources s ON s.id=h.source_id JOIN memory_facade_bindings b ON b.id=s.binding_id WHERE q.source='implicit.v2' AND b.account_id=$1 AND s.actor_id=$2 AND s.session_id=$3")
         .bind(a.scope.tenant_id).bind(a.scope.actor_id).bind(session).fetch_one(&mut *a.tx).await?;
     let remaining = (200 - observed).max(0);
-    let rows:Vec<(Uuid,String,i64,Uuid)>=sqlx::query_as("SELECT id,item,revision,binding_id FROM (SELECT DISTINCT ON (x->>'id') r.id,r.binding_id,x->>'id' AS item,(x->>'revision')::bigint AS revision,r.created_at FROM memory_retrieval_receipts r CROSS JOIN LATERAL jsonb_array_elements(r.selection) x JOIN memory_capture_handoffs h ON h.id=$1 WHERE (r.binding_id=$2 OR EXISTS(SELECT 1 FROM memory_facade_bindings global_binding JOIN memory_facade_bindings project ON project.id=$2 WHERE global_binding.id=r.binding_id AND project.scope_type='project' AND global_binding.account_id=project.account_id AND global_binding.scope_type='global_user')) AND r.actor_id=$3 AND r.session_id=$4 AND r.purpose='recall' AND r.learning_allowed AND NOT r.withheld AND NOT r.invalidated AND r.created_at<h.created_at AND coalesce((x->>'candidate')::boolean,false)=false AND NOT EXISTS(SELECT 1 FROM memory_feedback q JOIN memory_capture_handoffs prior ON prior.id=q.handoff_id JOIN memory_capture_sources src ON src.id=prior.source_id JOIN memory_retrieval_receipts prior_receipt ON prior_receipt.id=q.receipt_id WHERE q.source='implicit.v2' AND prior_receipt.binding_id=r.binding_id AND src.actor_id=r.actor_id AND src.session_id=r.session_id AND q.item_id=x->>'id') ORDER BY x->>'id',r.created_at DESC,r.id) picked ORDER BY created_at DESC,id,item LIMIT $5")
-        .bind(handoff).bind(a.scope.binding_id).bind(a.scope.actor_id).bind(session).bind(remaining).fetch_all(&mut *a.tx).await?;
+    // The session's own deliveries, and the global ones composed with them: a
+    // host session has another id in the global scope (EX-300). Those only
+    // join while grading is on and their grade is due, after the session's own.
+    let rows: Vec<(Uuid, String, i64, Uuid, bool, bool)> = sqlx::query_as(
+        "WITH own AS MATERIALIZED (
+           SELECT id,composition_id FROM memory_retrieval_receipts WHERE binding_id=$2 AND actor_id=$3 AND session_id=$4
+         ), delivered AS (
+           SELECT r.id,false AS linked FROM memory_retrieval_receipts r WHERE r.actor_id=$3 AND r.session_id=$4
+            AND (r.binding_id=$2 OR EXISTS(SELECT 1 FROM memory_facade_bindings g JOIN memory_facade_bindings p ON p.id=$2
+              WHERE g.id=r.binding_id AND p.scope_type='project' AND g.account_id=p.account_id AND g.scope_type='global_user'))
+           UNION ALL
+           SELECT DISTINCT r.id,true FROM own JOIN memory_retrieval_receipts r ON r.composition_id=own.composition_id
+            WHERE $6 AND r.binding_id<>$2 AND r.actor_id=$3 AND r.session_id IS DISTINCT FROM $4
+             AND $4 IN (SELECT x.session_id FROM memory_receipt_sessions(r) x)
+         ), picked AS (
+           SELECT DISTINCT ON (x->>'id') r.id,r.binding_id,x->>'id' AS item,(x->>'revision')::bigint AS revision,r.created_at,d.linked
+           FROM delivered d JOIN memory_retrieval_receipts r ON r.id=d.id
+           CROSS JOIN LATERAL jsonb_array_elements(memory_output_items(r)) x
+           JOIN memory_capture_handoffs h ON h.id=$1
+           WHERE r.purpose='recall' AND r.learning_allowed AND NOT r.withheld AND NOT r.invalidated
+            AND r.created_at<h.created_at AND coalesce((x->>'candidate')::boolean,false)=false
+            AND NOT EXISTS(SELECT 1 FROM memory_feedback q
+              JOIN memory_capture_handoffs prior ON prior.id=q.handoff_id
+              JOIN memory_capture_sources src ON src.id=prior.source_id
+              JOIN memory_retrieval_receipts prior_receipt ON prior_receipt.id=q.receipt_id
+              WHERE q.source='implicit.v2' AND prior_receipt.binding_id=r.binding_id AND src.actor_id=r.actor_id
+               AND src.session_id=$4 AND q.item_id=x->>'id')
+           ORDER BY x->>'id',d.linked,r.created_at DESC,r.id
+         ), graded AS (
+           SELECT picked.*,$6 AND memory_grade_due($7,item,revision) AS due FROM picked
+         )
+         SELECT id,item,revision,binding_id,due,linked FROM graded WHERE due OR NOT linked
+         ORDER BY linked,created_at DESC,id,item LIMIT $5",
+    )
+    .bind(handoff)
+    .bind(a.scope.binding_id)
+    .bind(a.scope.actor_id)
+    .bind(session)
+    .bind(remaining)
+    .bind(grade)
+    .bind(a.scope.tenant_id)
+    .fetch_all(&mut *a.tx)
+    .await?;
     let mut changed = BTreeSet::new();
-    for (receipt, item, revision, binding) in rows {
+    for (receipt, item, revision, binding, mut due, linked) in rows {
         let record: Record = if binding != a.scope.binding_id {
             match super::global::item(&mut a.tx, &a.scope, receipt, &item, revision).await {
-                Ok((_, v)) => v.record,
+                Ok((_, v)) => {
+                    // Another project may have asked for this grade since the
+                    // query above. The global binding is locked from here on, so
+                    // a new statement sees every committed request.
+                    if grade {
+                        due = sqlx::query_scalar("SELECT memory_grade_due($1,$2,$3)")
+                            .bind(a.scope.tenant_id)
+                            .bind(&item)
+                            .bind(revision)
+                            .fetch_one(&mut *a.tx)
+                            .await?;
+                    }
+                    if linked && !due {
+                        continue;
+                    }
+                    v.record
+                }
                 Err(Error::Denied | Error::NotFound | Error::Conflict) => continue,
                 Err(e) => return Err(e),
             }
@@ -146,9 +207,9 @@ pub(in crate::memory) async fn handoff(
             record
         };
         let score = implicit_score(&record.title, &record.summary, &record.content, &text);
-        sqlx::query("INSERT INTO memory_feedback(id,binding_id,tenant_id,receipt_id,item_id,item_revision,source,signal,score,actor_id,handoff_id) VALUES($1,$2,$3,$4,$5,$6,'implicit.v2',$7,$8,$9,$10) ON CONFLICT DO NOTHING")
-            .bind(Uuid::new_v4()).bind(binding).bind(a.scope.tenant_id).bind(receipt).bind(&item).bind(revision).bind(if score>0.0{"positive"}else{"unknown"}).bind(score).bind(a.scope.actor_id).bind(handoff).execute(&mut *a.tx).await?;
-        if grade {
+        sqlx::query("INSERT INTO memory_feedback(id,binding_id,tenant_id,receipt_id,item_id,item_revision,source,signal,score,actor_id,handoff_id,reason) VALUES($1,$2,$3,$4,$5,$6,'implicit.v2',$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING")
+            .bind(Uuid::new_v4()).bind(binding).bind(a.scope.tenant_id).bind(receipt).bind(&item).bind(revision).bind(if score>0.0{"positive"}else{"unknown"}).bind(score).bind(a.scope.actor_id).bind(handoff).bind((grade && !due).then_some(NOT_DUE)).execute(&mut *a.tx).await?;
+        if due {
             sqlx::query("INSERT INTO memory_feedback_judge_queue(handoff_id,receipt_id,item_id,item_revision,binding_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
                 .bind(handoff).bind(receipt).bind(item).bind(revision).bind(a.scope.binding_id).execute(&mut *a.tx).await?;
         }
@@ -159,20 +220,6 @@ pub(in crate::memory) async fn handoff(
     if !changed.is_empty() {
         sqlx::query("UPDATE memory_item_store_state SET snapshot_revision=snapshot_revision+1 WHERE binding_id=ANY($1)")
             .bind(changed.into_iter().collect::<Vec<_>>()).execute(&mut *a.tx).await?;
-    }
-    Ok(())
-}
-
-pub(super) async fn repeat(a: &mut Access, receipt: Uuid) -> Result<()> {
-    // Distinct attested sessions, at most one modest vote per genuine recall.
-    let inserted=sqlx::query("INSERT INTO memory_feedback(id,binding_id,tenant_id,receipt_id,item_id,item_revision,source,signal,score,actor_id) SELECT gen_random_uuid(),r.binding_id,$2,r.id,x->>'id',(x->>'revision')::bigint,'repeat_recall.v1','positive',0.30,r.actor_id FROM memory_retrieval_receipts r CROSS JOIN LATERAL jsonb_array_elements(r.selection) x JOIN memory_item_versions v ON v.tenant_id=$2 AND v.id=x->>'id' AND v.revision=(x->>'revision')::bigint WHERE r.id=$1 AND r.learning_allowed AND NOT r.withheld AND r.session_id IS NOT NULL AND NOT r.invalidated AND EXISTS(SELECT 1 FROM memory_retrieval_receipts p WHERE p.binding_id=r.binding_id AND p.learning_allowed AND p.purpose='recall' AND NOT p.withheld AND NOT p.invalidated AND p.session_id<>r.session_id AND p.created_at<r.created_at AND p.created_at>r.created_at-interval '30 days' AND p.selection @> jsonb_build_array(jsonb_build_object('id',v.id)) AND NOT EXISTS(SELECT 1 FROM memory_capture_sources s JOIN memory_facade_bindings b ON b.id=s.binding_id WHERE b.account_id=$2 AND s.actor_id=p.actor_id AND s.session_id=p.session_id AND (s.erased OR s.internal OR s.excluded))) ON CONFLICT DO NOTHING")
-        .bind(receipt).bind(a.scope.tenant_id).execute(&mut *a.tx).await?.rows_affected();
-    if inserted > 0 {
-        // Retain the old observation for audit, while retiring only passive
-        // demotions. Independent judged and explicit misses remain untouched.
-        sqlx::query("UPDATE memory_feedback f SET excluded=true,reason='superseded_by_later_repeat_recall' FROM memory_feedback_eligible r WHERE r.receipt_id=$1 AND r.source='repeat_recall.v1' AND r.binding_id=f.binding_id AND r.item_id=f.item_id AND f.source='unused_demotion.v1' AND NOT f.excluded AND f.recorded_at<r.recorded_at")
-            .bind(receipt).execute(&mut *a.tx).await?;
-        a.advance().await?;
     }
     Ok(())
 }

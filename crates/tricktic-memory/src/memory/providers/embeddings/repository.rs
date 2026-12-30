@@ -246,6 +246,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(total, (2, 3_000_000));
+        // Writer has its own $0.50 ceiling, even with room in the shared ledger.
+        spend.reserve("metrix-writer", 4_166_666).await.unwrap();
+        spend.0.close().await;
+        let spend = Spend::open(&path).await.unwrap();
+        assert!(matches!(
+            spend.reserve("metrix-writer", 1).await,
+            Err(adapters::Failure::Quota)
+        ));
         spend.reserve("tricktic-crm", 1).await.unwrap();
         spend.0.close().await;
         std::fs::remove_dir_all(dir).unwrap();

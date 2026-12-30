@@ -256,6 +256,7 @@ impl Adapter for Offline {
         Ok(Reply {
             value,
             observed_model: model.model.clone(),
+            billed_tokens: None,
             observed_revision: model.model_revision.clone(),
             cost: if showcase() {
                 Cost::Unknown

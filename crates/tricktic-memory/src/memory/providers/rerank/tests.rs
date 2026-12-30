@@ -1,10 +1,12 @@
 use super::*;
 use adapters::Adapter;
+mod bursts;
 mod chooser;
 mod database;
 mod deliberate;
 mod fixture;
 mod lifecycle;
+mod lite;
 mod model_replay;
 mod reliability;
 mod task_start;

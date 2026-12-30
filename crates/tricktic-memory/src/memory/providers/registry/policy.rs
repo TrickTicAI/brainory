@@ -33,6 +33,24 @@ pub(super) fn validate(p: &Policy) -> Result<()> {
     }
     Ok(())
 }
+/// The policies of these scopes under share locks, in the order asked for:
+/// scope, revision, policy. A scope without a policy admits nothing.
+///
+/// EX-301: whoever locks more than one policy row locks the account's first
+/// and the others by `scope_id`. Any second order can deadlock with this one.
+pub(super) async fn shared(
+    tx: &mut Transaction<'static, Postgres>,
+    tenant: Uuid,
+    scopes: &[Uuid],
+) -> Result<Vec<(Uuid, i64, Value)>> {
+    let rows: Vec<(Uuid, i64, Value)> = sqlx::query_as("SELECT scope_id,revision,policy FROM memory_provider_policies WHERE tenant_id=$1 AND scope_id=ANY($2) ORDER BY scope_id<>$1,scope_id FOR SHARE")
+        .bind(tenant).bind(scopes).fetch_all(&mut **tx).await?;
+    scopes
+        .iter()
+        .map(|id| rows.iter().find(|row| row.0 == *id).cloned())
+        .collect::<Option<_>>()
+        .ok_or(Error::Denied)
+}
 pub(super) fn allows(p: &Policy, m: &Model, sensitivities: &[String]) -> bool {
     (!matches!(m.placement, Placement::Cloud) || p.cloud_allowed)
         && p.endpoints.contains(&m.endpoint)
@@ -275,7 +293,7 @@ impl Providers {
             .bind(a.scope.tenant_id.to_string())
             .execute(&mut *a.tx)
             .await?;
-        let policies: Vec<(Uuid, Value)> = sqlx::query_as("SELECT scope_id,policy FROM memory_provider_policies WHERE tenant_id=$1 ORDER BY scope_id FOR UPDATE")
+        let policies: Vec<(Uuid, Value)> = sqlx::query_as("SELECT scope_id,policy FROM memory_provider_policies WHERE tenant_id=$1 ORDER BY scope_id<>$1,scope_id FOR UPDATE")
             .bind(a.scope.tenant_id).fetch_all(&mut *a.tx).await?;
         let total = policies.len();
         let mut changed = 0;

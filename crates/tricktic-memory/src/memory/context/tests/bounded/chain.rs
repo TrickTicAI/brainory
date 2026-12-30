@@ -300,3 +300,86 @@ async fn bounded_recall_source_revision_and_erasure_invalidate_completed_pack() 
         );
     }
 }
+
+/// EX-295: a briefing with a researcher's finds still needs the exact number. The
+/// direct recall never had them, so it cannot say whether they changed.
+#[tokio::test]
+async fn a_find_that_was_contradicted_in_the_middle_is_not_delivered() {
+    for at in ["none", "pack", "reply"] {
+        let mut f = fixture().await;
+        let decision = fact(
+            &f,
+            "mem_decision",
+            "Quasar rollout decision",
+            "Decision: prepare quasar rollout with the amber latch closed.",
+        );
+        let reason = fact(
+            &f,
+            "mem_reason",
+            "Recovery rationale",
+            "Decision has reason Retry duplication.",
+        );
+        f.import(vec![decision.clone(), reason.clone()]).await;
+        f.fence.mode = Mode::Learn;
+        f.fence.policy_epochs[0] = 2;
+        sqlx::query("UPDATE memory_item_store_state SET mode='learn',policy_epochs=ARRAY[2,1,1] WHERE binding_id=$1")
+            .bind(f.scope.binding_id)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        seed(&f, &decision.id, &["Decision"]).await;
+        let source = seed(&f, &reason.id, &["Decision", "Retry duplication"]).await;
+        edge(
+            &f,
+            source,
+            "Decision",
+            "Retry duplication",
+            "decision_reason",
+            "Decision has reason Retry duplication.",
+        )
+        .await;
+        let mut q = request(&f).await;
+        q.max_tokens = 16000;
+        // It only follows a relation. No search of its own shows that it was here.
+        recorded(
+            &mut f,
+            vec![
+                follow(&decision.id, "decision_reason"),
+                action("finish", &reason.id),
+            ],
+        );
+        let f = Arc::new(f);
+        let (writer, id) = (f.clone(), reason.id.clone());
+        let step = Arc::new(move |name| {
+            let (f, id) = (writer.clone(), id.clone());
+            Box::pin(async move {
+                if name == at {
+                    f.store
+                        .staleness_signal(&f.scope, &f.fence, &id, &json!({"flag":"contradicted"}))
+                        .await
+                        .unwrap();
+                }
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        });
+        let dispatch = Dispatch {
+            contract_version: ADAPTER_VERSION.into(),
+            request_id: Uuid::new_v4(),
+            method: "POST".into(),
+            path: "/api/memory/v1/context-pack".into(),
+            query: None,
+            body: json!(q),
+            scope: f.scope.clone(),
+            fence: f.fence.clone(),
+            idempotency_key: Some(Uuid::new_v4().to_string()),
+            expected_revision: None,
+            stream_cursor: None,
+        };
+        let reply = crate::memory::context::kept::POINT
+            .scope(step, f.context.dispatch(dispatch))
+            .await;
+        assert_eq!(state(&f).await, ("completed".into(), 2, 0), "{at}");
+        // Without the find or refused: both are right.
+        let found = reply.is_ok_and(|r| r.body.to_string().contains(&reason.id));
+        assert_eq!(found, at == "none", "{at}");
+    }
+}

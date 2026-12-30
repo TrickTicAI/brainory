@@ -200,6 +200,9 @@ def remember_receipt(client, data):
             import json
             receipt = str(uuid.UUID(data["recall_id"]))
             items = data.get("memory_item_ids", [])
+            for key in ("rules_brief", "project_rulebook"):
+                if isinstance(data.get(key), dict) and isinstance(items, list):
+                    items = items + [i["id"] for i in data[key].get("items", []) if isinstance(i, dict) and "id" in i]
             if not isinstance(items, list) or len(items) > 1000 or not all(isinstance(v, str) and len(v) <= 256 for v in items):
                 raise ClientError("invalid_response")
             state.db.execute("INSERT OR REPLACE INTO recall_routes VALUES(?,?,?,?)", (receipt, client.config["credential_id"], json.dumps(items), time.time()))
@@ -245,6 +248,11 @@ import contextvars
 _OUTPUT = contextvars.ContextVar('memory_output', default=())
 
 
+class OutputEvent(dict):
+    """Only event_id and ticket travel on recall requests."""
+    item_output = False
+
+
 def begin_event(client, arguments, count):
     if count not in (1, 2):
         return None
@@ -263,13 +271,18 @@ def begin_event(client, arguments, count):
         raise
     if result.get('contract') != 'memory.recall-event/v1':
         return None
-    event = {'event_id': str(uuid.UUID(result['event_id'])), 'ticket': str(uuid.UUID(result['ticket']))}
+    event = OutputEvent(event_id=str(uuid.UUID(result['event_id'])), ticket=str(uuid.UUID(result['ticket'])))
+    event.item_output = result.get('item_output') is True
+    event.rule_output = result.get("rule_output") is True
     composition(event)
     return event
 
 
 def pending_output(client, event, reply):
     if event is None:
+        return
+    if getattr(event, "item_output", False):
+        _OUTPUT.set(_OUTPUT.get() + ((client, event, reply),))
         return
     from host.memory import items
     selected = items(reply)
@@ -279,15 +292,28 @@ def pending_output(client, event, reply):
     _OUTPUT.set(_OUTPUT.get() + ((client, event, rows),))
 
 
-def acknowledge_output(text):
+def acknowledge_output(text, fitted=None):
     pending = _OUTPUT.get()
     _OUTPUT.set(())
     for client, event, rows in pending:
-        if any(not isinstance(row, str) or not row or row not in text for row in rows):
+        body = dict(event, action='acknowledge_output')
+        if getattr(event, "item_output", False):
+            from .output import appearances
+            try:
+                body['outputs'] = appearances(rows, text)
+                if getattr(event, "rule_output", False) and fitted is not None:
+                    before = appearances(rows, fitted) if fitted != text else body['outputs']
+                    for leg, original in zip(body['outputs'], before):
+                        leg["before_presentation"] = [ref for ref in original["emitted"]
+                                                      if ref["section"] in ("theme", "rulebook")]
+            except (KeyError, ValueError, TypeError, IndexError, AttributeError):
+                continue  # Unsupported structure is not proof of an empty result.
+            rows = [item for leg in body['outputs'] for item in leg['emitted']]
+        elif any(not isinstance(row, str) or not row or row not in text for row in rows):
             continue
         from native_evidence import output
         try:
-            client.request('/recall-events', dict(event, action='acknowledge_output'))
+            client.request('/recall-events', body)
         except (ClientError, OSError, ValueError):
             output(event, rows, False)  # Output already emitted; ack remains unknown.
         else:

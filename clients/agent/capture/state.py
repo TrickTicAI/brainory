@@ -1,10 +1,12 @@
 """Bounded owner-private spool. Revoked content is scrubbed, never redrained."""
 from __future__ import annotations
 from contextlib import contextmanager
+import contextvars
 import fcntl
 import json
 import os
 from pathlib import Path
+import random
 import sqlite3
 import stat
 import time
@@ -17,6 +19,24 @@ MAX_BYTES=4*1024*1024
 MAX_RECORD=128*1024
 MAX_AGE=7*86400
 MAX_QUARANTINE=32
+# EX-299: when a hook's background work must stop waiting (monotonic time).
+# None waits for as long as it takes.
+DEADLINE=contextvars.ContextVar("memory_state_deadline",default=None)
+
+class Busy(ClientError):
+    """Another process kept the lock. Nothing was changed; the next hook tries again."""
+
+# Seconds the database itself waits for somebody who writes without the lock:
+# what is left of the caller's time, within these two.
+PATIENCE_LEAST=1
+PATIENCE_MOST=5
+
+def _patience(deadline):
+    left=PATIENCE_MOST if deadline is None else deadline-time.monotonic()
+    return min(PATIENCE_MOST,max(PATIENCE_LEAST,left))
+
+def out_of_time():
+    return DEADLINE.get() is not None and time.monotonic()>=DEADLINE.get()
 
 class State:
     def __init__(self, root=None):
@@ -26,11 +46,29 @@ class State:
         if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode&0o077:
             raise ClientError("unsafe_state")
         self.lock_fd=self._open("lock")
-        fd=self._open("state.sqlite3")
-        os.close(fd)
-        self.db=sqlite3.connect(self.root/"state.sqlite3", timeout=1)
-        self.db.execute("PRAGMA secure_delete=ON")
-        self.db.executescript("""
+        os.close(self._open("state.sqlite3"))
+        self._db=None
+
+    @property
+    def db(self):
+        """The database. `locked` opens it under the lock. A reader without the
+        lock waits a second at most when somebody is writing."""
+        if self._db is None:
+            self._connect(PATIENCE_LEAST)
+        return self._db
+
+    def _connect(self,patience):
+        db=sqlite3.connect(self.root/"state.sqlite3", timeout=patience)
+        try:
+            db.execute("PRAGMA secure_delete=ON")
+            self._tables(db)
+        except BaseException:
+            db.close()
+            raise
+        self._db=db
+
+    def _tables(self,db):
+        db.executescript("""
         CREATE TABLE IF NOT EXISTS boundaries(source TEXT PRIMARY KEY, state TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, source TEXT NOT NULL, payload TEXT,
           created REAL NOT NULL, due REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -45,14 +83,43 @@ class State:
             raise ClientError("unsafe_state")
         return fd
 
+    def _acquire(self,deadline):
+        if deadline is None:
+            fcntl.flock(self.lock_fd,fcntl.LOCK_EX)
+            return
+        while True:
+            try:
+                fcntl.flock(self.lock_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                left=deadline-time.monotonic()
+                if left<=0:
+                    raise Busy() from None
+                # Not all at the same beat, or one may always come too late.
+                time.sleep(min(random.uniform(0.01,0.05),left))
+
     @contextmanager
-    def locked(self):
-        fcntl.flock(self.lock_fd,fcntl.LOCK_EX)
+    def locked(self,wait=None):
+        """`wait` seconds at most, and never past DEADLINE when one is set.
+
+        EX-296: the database is opened and its tables are made only under the
+        lock. Outside it, a receipt was lost when others wrote for a second."""
+        deadline=DEADLINE.get()
+        if wait is not None:
+            deadline=min(time.monotonic()+wait,float("inf") if deadline is None else deadline)
+        self._acquire(deadline)
         try:
+            # Clients up to EX-299 still read the database without the lock.
+            if self._db is None:
+                self._connect(_patience(deadline))
+            else:
+                self._db.execute(f"PRAGMA busy_timeout={int(_patience(deadline)*1000)}")
             yield
-            self.db.commit()
+            self._db.execute(f"PRAGMA busy_timeout={int(_patience(deadline)*1000)}")
+            self._db.commit()
         except BaseException:
-            self.db.rollback()
+            if self._db is not None:
+                self._db.rollback()
             raise
         finally:
             fcntl.flock(self.lock_fd,fcntl.LOCK_UN)
@@ -61,9 +128,15 @@ class State:
         r=self.db.execute("SELECT state FROM boundaries WHERE source=?",(source,)).fetchone()
         return json.loads(r[0]) if r else {}
 
-    def save(self,source,state):
-        # Only IDs, byte boundaries, keyed file guards and policy epochs here.
+    def make_room(self):
         self.db.execute("DELETE FROM boundaries WHERE rowid NOT IN (SELECT rowid FROM boundaries ORDER BY rowid DESC LIMIT 1023)")
+
+    def save(self,source,state):
+        self.make_room()
+        self.put(source,state)
+
+    def put(self,source,state):
+        # Only IDs, byte boundaries, keyed file guards and policy epochs here.
         self.db.execute("INSERT INTO boundaries VALUES(?,?) ON CONFLICT(source) DO UPDATE SET state=excluded.state",
                         (source,json.dumps(state)))
 
@@ -119,5 +192,6 @@ class State:
         return done
 
     def close(self):
-        self.db.close()
+        if self._db is not None:
+            self._db.close()
         os.close(self.lock_fd)

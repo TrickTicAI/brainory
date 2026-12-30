@@ -106,6 +106,7 @@ impl Adapter for FakeSubscription {
         Ok(Reply {
             value,
             observed_model: m.model.clone(),
+            billed_tokens: None,
             observed_revision: m.model_revision.clone(),
             cost: Cost::Unknown,
         })

@@ -5,15 +5,16 @@ pub const DEGRADED_THRESHOLD: f64 = 0.10;
 pub const MINIMUM_CALLS: u64 = 20;
 impl Quality {
     pub(super) async fn reliability(
-        a: &mut Access,
+        tx: &mut AlarmTx,
+        binding: Uuid,
         from: OffsetDateTime,
         to: OffsetDateTime,
     ) -> Result<Value> {
         let mut value: Value = sqlx::query_scalar(include_str!("reliability.sql"))
-            .bind(a.scope.binding_id)
+            .bind(binding)
             .bind(from)
             .bind(to)
-            .fetch_one(&mut *a.tx)
+            .fetch_one(&mut **tx)
             .await?;
         value["thresholds"] = json!({"failure_rate":FAILURE_THRESHOLD,"degraded_rate":DEGRADED_THRESHOLD,"minimum_calls":MINIMUM_CALLS});
         value["alarms"] = alarms(&value);

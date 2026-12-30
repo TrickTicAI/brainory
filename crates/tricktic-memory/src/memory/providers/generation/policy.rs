@@ -110,7 +110,10 @@ impl Providers {
         snapshots: &Snapshots,
     ) -> Result<Transaction<'static, Postgres>> {
         let mut tx = self.pool.begin().await?;
-        for (id, expected, policy) in snapshots {
+        // Locked in the one order of `registry::policy::shared`.
+        let mut ordered: Vec<_> = snapshots.iter().collect();
+        ordered.sort_unstable_by_key(|(id, _, _)| (*id != scope.tenant_id, *id));
+        for (id, expected, policy) in ordered {
             let row:Option<(i64,Value)>=sqlx::query_as("SELECT revision,policy FROM memory_provider_policies WHERE tenant_id=$1 AND scope_id=$2 FOR SHARE")
                 .bind(scope.tenant_id).bind(id).fetch_optional(&mut *tx).await?;
             if row.as_ref() != Some(&(*expected, policy.clone())) {

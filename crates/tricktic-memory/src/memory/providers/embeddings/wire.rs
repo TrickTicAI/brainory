@@ -144,6 +144,7 @@ pub(super) fn decode_checked(
     Ok(adapters::Reply {
         observed_model: model.model.clone(),
         // The pin identifies this adapter contract, not a provider weight hash.
+        billed_tokens: None,
         observed_revision: revision(&model.provider)
             .map_err(|_| "model_identity")?
             .into(),

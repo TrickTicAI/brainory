@@ -13,18 +13,22 @@ pub(super) fn metrics(lookups: u64, nonempty: u64) -> Value {
         "near_empty":lookups >= MIN_LOOKUPS && rate.is_some_and(|r| r < MIN_RATE)})
 }
 impl Quality {
-    pub(super) async fn automatic_health(a: &mut Access, to: OffsetDateTime) -> Result<Value> {
+    pub(super) async fn automatic_health(
+        tx: &mut AlarmTx,
+        binding: Uuid,
+        to: OffsetDateTime,
+    ) -> Result<Value> {
         let (lookups, nonempty, skipped): (i64, i64, i64) =
             sqlx::query_as(include_str!("automatic.sql"))
-                .bind(a.scope.binding_id)
+                .bind(binding)
                 .bind(to)
-                .fetch_one(&mut *a.tx)
+                .fetch_one(&mut **tx)
                 .await?;
         let mut value = metrics(lookups as u64, nonempty as u64);
         let legacy: (i64, i64, i64) = sqlx::query_as(include_str!("automatic_legacy.sql"))
-            .bind(a.scope.binding_id)
+            .bind(binding)
             .bind(to)
-            .fetch_one(&mut *a.tx)
+            .fetch_one(&mut **tx)
             .await?;
         value["legacy_lookups"] = json!(legacy.0);
         value["legacy_nonempty"] = json!(legacy.1);
@@ -33,9 +37,9 @@ impl Quality {
         value["fallback"] = json!(true);
         value["skipped"] = json!(skipped);
         let prompts: Value = sqlx::query_scalar(include_str!("automatic_tasks.sql"))
-            .bind(a.scope.binding_id)
+            .bind(binding)
             .bind(to)
-            .fetch_one(&mut *a.tx)
+            .fetch_one(&mut **tx)
             .await?;
         if let (Some(target), Some(source)) = (value.as_object_mut(), prompts.as_object()) {
             target.extend(source.clone());

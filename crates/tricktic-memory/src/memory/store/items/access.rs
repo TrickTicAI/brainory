@@ -28,7 +28,25 @@ impl ItemStore {
         capability: &str,
         write: bool,
     ) -> Result<Access> {
-        let mut a = self.access_base(scope, expected, capability, write).await?;
+        if !self.context().enabled() {
+            return Err(Error::Unavailable);
+        }
+        let tx = timing::measure(Detail::Pool, self.pool.begin()).await?;
+        self.access_in(tx, scope, expected, capability, write).await
+    }
+    /// `access` in a transaction its caller has just opened and not yet used, on
+    /// a connection the caller had already (EX-295).
+    pub(in crate::memory) async fn access_in(
+        &self,
+        tx: Transaction<'static, Postgres>,
+        scope: &Scope,
+        expected: &Fence,
+        capability: &str,
+        write: bool,
+    ) -> Result<Access> {
+        let mut a = self
+            .access_base_in(tx, scope, expected, capability, write)
+            .await?;
         if scope.scope_type == "business_context" {
             a.business = Some(
                 super::super::business_context::integration::resolve(
@@ -49,8 +67,23 @@ impl ItemStore {
         if !self.context().enabled() {
             return Err(Error::Unavailable);
         }
+        let tx = timing::measure(Detail::Pool, self.pool.begin()).await?;
+        self.access_base_in(tx, scope, expected, capability, write)
+            .await
+    }
+    async fn access_base_in(
+        &self,
+        tx: Transaction<'static, Postgres>,
+        scope: &Scope,
+        expected: &Fence,
+        capability: &str,
+        write: bool,
+    ) -> Result<Access> {
+        if !self.context().enabled() {
+            return Err(Error::Unavailable);
+        }
         admitted_access(
-            timing::measure(Detail::Pool, self.pool.begin()).await?,
+            tx,
             scope,
             expected,
             capability,
@@ -122,41 +155,6 @@ impl ItemStore {
             "recall",
             false,
             AccessPurpose::SelectionRead,
-            self.context().fixture(),
-        )
-        .await?;
-        if scope.scope_type == "business_context" {
-            access.business = Some(
-                super::super::business_context::integration::resolve(
-                    &mut access.tx,
-                    scope,
-                    "recall",
-                    false,
-                )
-                .await?,
-            );
-        }
-        Ok(access)
-    }
-
-    /// A recall with session learning is a writer even though its permission is
-    /// still recall. Acquire exclusive admission before reading the snapshot;
-    /// upgrading two shared recall transactions at feedback time can deadlock.
-    pub(in crate::memory) async fn recall_feedback_access(
-        &self,
-        scope: &Scope,
-        expected: &Fence,
-    ) -> Result<Access> {
-        if !self.context().enabled() {
-            return Err(Error::Unavailable);
-        }
-        let (mut access, _) = admitted_access(
-            timing::measure(Detail::Pool, self.pool.begin()).await?,
-            scope,
-            expected,
-            "recall",
-            false,
-            AccessPurpose::RecallFeedback,
             self.context().fixture(),
         )
         .await?;
@@ -481,7 +479,6 @@ async fn validate_scope(
                 AccessPurpose::JobAdmission => "job_gate",
                 AccessPurpose::SelectionRead => "selection_read",
                 AccessPurpose::JobCommit => "job_commit",
-                AccessPurpose::RecallFeedback => "recall_feedback",
                 _ if write => "write",
                 _ => "read",
             }
@@ -747,6 +744,15 @@ impl Access {
         self.recheck().await?;
         self.tx.commit().await?;
         // Retain the owned independent filesystem pin through SQL commit.
+        drop(self.runtime_checks);
+        Ok(())
+    }
+    /// End an admission that only read. The authority is checked as in `commit`,
+    /// but a transaction that wrote nothing needs no durable commit: with row
+    /// locks held, COMMIT waits for a disk flush and ROLLBACK does not (EX-298).
+    pub(in crate::memory) async fn release(mut self) -> Result<()> {
+        self.recheck().await?;
+        self.tx.rollback().await?;
         drop(self.runtime_checks);
         Ok(())
     }

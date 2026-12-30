@@ -22,6 +22,8 @@ async fn explicit_marks_keep_shown_versions_and_reject_excluded_receipts() {
         .recall(&f.scope, &f.fence, q, true)
         .await
         .unwrap();
+    sqlx::query("UPDATE memory_retrieval_receipts SET confirmed_at=now(),emitted_positions=ARRAY[1] WHERE id=$1::uuid")
+        .bind(recalled["recall_id"].as_str().unwrap()).execute(&f.pool).await.unwrap();
     let feedback = Feedback::new(f.store.clone());
     let args =
         json!({"memory_item_id":f.record.id,"recall_id":recalled["recall_id"],"verdict":"useful"});
@@ -382,4 +384,194 @@ async fn judged_archival_is_reversible_history_and_erasure_is_not() {
         .restore_archive(&f.scope, &f.fence, &archived, 2, "restore")
         .await
         .is_err());
+}
+
+async fn maintenance_pair() -> Fixture {
+    let mut f = empty_fixture().await;
+    let mut other = f.record.clone();
+    other.id = format!("mem_{}", Uuid::new_v4());
+    other.lineage_id = Uuid::new_v4();
+    other.aliases.clear();
+    // Make the original the second unchecked item for the interleaved edit.
+    if other.id > f.record.id {
+        std::mem::swap(&mut other.id, &mut f.record.id);
+    }
+    import(&f, vec![version(other), version(f.record.clone())])
+        .await
+        .unwrap();
+    sqlx::query("UPDATE memory_item_store_state SET mode='learn',policy_epochs=ARRAY[2,1,1] WHERE binding_id=$1")
+        .bind(f.scope.binding_id).execute(&f.pool).await.unwrap();
+    f.fence.mode = Mode::Learn;
+    f.fence.policy_epochs = vec![2, 1, 1];
+    f
+}
+
+#[tokio::test]
+async fn maintenance_commits_each_check_and_preserves_protected_items() {
+    let f = maintenance_pair().await;
+    let feedback = Feedback::new(f.store.clone());
+    let result = feedback.maintain(&f.scope, &f.fence).await.unwrap();
+    assert_eq!(result["archived"], 0);
+    let transactions: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT xmin::text) FROM memory_maintenance_evidence
+         WHERE binding_id=$1 AND action='checked'",
+    )
+    .bind(f.scope.binding_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(transactions, 2);
+    let again = feedback.maintain(&f.scope, &f.fence).await.unwrap();
+    assert_eq!(again, json!({"stale_observations":0,"archived":0}));
+}
+
+/// EX-309: the worker's limit on lock waits, reached for the first item only.
+#[tokio::test]
+async fn maintenance_goes_on_after_an_item_that_is_busy() {
+    let f = maintenance_pair().await;
+    let first: String = sqlx::query_scalar(
+        "SELECT min(id) FROM memory_item_versions WHERE binding_id=$1 AND is_latest",
+    )
+    .bind(f.scope.binding_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let mut hold = f.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO memory_maintenance_evidence(id,binding_id,item_id,item_revision,action,evidence) SELECT gen_random_uuid(),$1,$2,revision,'checked','{}' FROM memory_item_versions WHERE binding_id=$1 AND id=$2 AND is_latest")
+        .bind(f.scope.binding_id).bind(&first).execute(&mut *hold).await.unwrap();
+    let worker = sqlx::postgres::PgPoolOptions::new()
+        .after_connect(|c, _| {
+            Box::pin(async move {
+                sqlx::query("SET lock_timeout='100ms'").execute(c).await?;
+                Ok(())
+            })
+        })
+        .connect_with(f.pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let store = ItemStore::new(
+        worker,
+        crate::memory::store::items::AuthoritySelection::OwnedFixture,
+    );
+    let feedback = Feedback::new(store);
+    feedback.maintain(&f.scope, &f.fence).await.unwrap();
+    hold.rollback().await.unwrap();
+    let checked: Vec<String> = sqlx::query_scalar(
+        "SELECT item_id FROM memory_maintenance_evidence WHERE binding_id=$1 AND action='checked'",
+    )
+    .bind(f.scope.binding_id)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(checked.len(), 1);
+    assert_ne!(checked[0], first);
+}
+
+#[tokio::test]
+async fn maintenance_releases_access_and_rechecks_item_and_grant_between_checks() {
+    let f = maintenance_pair().await;
+    let feedback = Feedback::new(f.store.clone());
+    let queue = feedback
+        .maintenance_queue(&f.scope, &f.fence)
+        .await
+        .unwrap();
+    assert_eq!(queue.len(), 2);
+    let (first, rev) = &queue[0];
+    feedback
+        .check_item(&f.scope, &f.fence, first, *rev)
+        .await
+        .unwrap();
+
+    // A second transaction can take the same project lock before the next check.
+    sqlx::query("SELECT 1 FROM memory_item_store_state WHERE binding_id=$1 FOR UPDATE NOWAIT")
+        .bind(f.scope.binding_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let (second, rev) = &queue[1];
+    assert_eq!(second, &f.record.id);
+    let pending = feedback
+        .maintenance_queue(&f.scope, &f.fence)
+        .await
+        .unwrap();
+    assert_eq!(pending[0], queue[1]);
+    let mut replacement = f.record.clone();
+    replacement.content = "A newer synthetic fact".into();
+    f.store
+        .edit(
+            &f.scope,
+            &f.fence,
+            second,
+            Uuid::new_v4(),
+            "edit-between-checks",
+            crate::memory::store::items::Edit {
+                expected_revision: *rev,
+                replacement,
+                applicability_confirmation: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        feedback
+            .check_item(&f.scope, &f.fence, second, *rev)
+            .await
+            .unwrap(),
+        (0, 0)
+    );
+
+    let current = feedback
+        .maintenance_queue(&f.scope, &f.fence)
+        .await
+        .unwrap();
+    assert_ne!(current[0].0, *second);
+    sqlx::query("UPDATE memory_facade_grants SET revoked_at=now() WHERE id=$1")
+        .bind(f.grant)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(feedback
+        .check_item(&f.scope, &f.fence, &current[0].0, current[0].1)
+        .await
+        .is_err());
+    let checks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM memory_maintenance_evidence WHERE binding_id=$1 AND action='checked'",
+    )
+    .bind(f.scope.binding_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(checks, 1);
+}
+
+#[tokio::test]
+async fn maintenance_skips_lineages_fenced_after_selection() {
+    let f = maintenance_pair().await;
+    let feedback = Feedback::new(f.store.clone());
+    let pending = feedback
+        .maintenance_queue(&f.scope, &f.fence)
+        .await
+        .unwrap();
+    let (id, revision) = &pending[1];
+    assert_eq!(id, &f.record.id);
+    sqlx::query("INSERT INTO memory_item_erasure_fences(tenant_id,binding_id,job_id,ledger_seq,lineage_id) VALUES($1,$2,$3,1,$4)")
+        .bind(f.scope.tenant_id).bind(f.scope.binding_id).bind(Uuid::new_v4()).bind(f.record.lineage_id).execute(&f.pool).await.unwrap();
+    assert_eq!(
+        feedback
+            .check_item(&f.scope, &f.fence, id, *revision)
+            .await
+            .unwrap(),
+        (0, 0)
+    );
+    assert_eq!(
+        feedback
+            .maintenance_queue(&f.scope, &f.fence)
+            .await
+            .unwrap(),
+        pending[..1]
+    );
+    let untouched: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM memory_maintenance_evidence WHERE binding_id=$1 AND item_id=$2)")
+        .bind(f.scope.binding_id).bind(id).fetch_one(&f.pool).await.unwrap();
+    assert!(untouched);
 }

@@ -470,3 +470,158 @@ async fn expire_lease(pool: &PgPool, id: Uuid) {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn health_sweep_clears_idle_alarms_without_grants_or_replay() {
+    use crate::memory::{health::Health, quality::Quality, service::alarms_due_at};
+    let f = fixture().await;
+    let binding = f.scope.binding_id;
+    sqlx::query("UPDATE memory_usefulness_grading SET enabled=false")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO memory_quality_alarms(binding_id,code,active)
+         SELECT $1,code,true FROM unnest(ARRAY['background_model_stalled','judge_latency_over_one_hour',
+         'usefulness_judge_stalled','promotion_audit_low_precision','capture_save_needs_review',
+         'retrieval_partial','retrieval_low_precision','recall_failure_rate_high']) code").bind(binding).execute(&f.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO memory_quality_runs(id,binding_id,kind,day,state,report)
+      VALUES(gen_random_uuid(),$1,'live_v1',current_date,'partial','{\"status\":\"partial\"}')",
+    )
+    .bind(binding)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let quality = Quality::new(f.store.clone())
+        .alarms(&f.scope, &f.fence)
+        .await
+        .unwrap();
+    assert_eq!(quality["usefulness_judge"], "disabled");
+    let health = Health::new(f.store.clone())
+        .health(&f.scope, &f.fence, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        health["components"]["quality"]["usefulness_judge"],
+        "disabled"
+    );
+    sqlx::query("UPDATE memory_facade_grants SET revoked_at=now()")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    assert_eq!(alarms_due_at(f.store.context(), now).await.unwrap(), 1);
+    // Backlog rules and a newer replay clear. Windowed evidence (a recall
+    // failure rate, an audit) has no traffic to read without a grant and stays.
+    let held = [
+        "promotion_audit_low_precision",
+        "recall_failure_rate_high",
+        "retrieval_partial",
+    ];
+    let active = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT code FROM memory_quality_alarms WHERE active ORDER BY code",
+        )
+        .fetch_all(&f.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(active().await, held);
+    // A replay that stopped running is not a clean replay.
+    alarms_due_at(f.store.context(), now + time::Duration::days(31))
+        .await
+        .unwrap();
+    assert_eq!(active().await, held);
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM memory_quality_runs")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(runs, 1);
+}
+
+#[tokio::test]
+async fn health_sweep_expires_all_kinds_and_reports_missed_captures() {
+    let f = fixture().await;
+    sqlx::query(
+        "INSERT INTO memory_learning_queue(id,binding_id,kind,subject,reference,expires_at)
+        SELECT gen_random_uuid(),$1,kind,kind,$2,now()-interval '31 days'
+        FROM unnest(ARRAY['memory.consolidate','memory.entities','memory.agent_write_judge']) kind",
+    )
+    .bind(f.scope.binding_id)
+    .bind(serde_json::json!(request(&f).reference))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO memory_learning_queue(id,binding_id,kind,subject,reference,expires_at)
+      VALUES(gen_random_uuid(),$1,'memory.entities','fresh','{}',now()+interval '1 day')",
+    )
+    .bind(f.scope.binding_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        f.worker.dispatch_background().await.unwrap();
+        let health = crate::memory::health::Health::new(f.store.clone())
+            .health(&f.scope, &f.fence, true)
+            .await
+            .unwrap();
+        let pipeline = &health["components"]["pipeline"];
+        assert_eq!(pipeline["learning_waiting"], 1);
+        assert_eq!(pipeline["learning_expired"], 3);
+        // No capture handoff stands behind this reference, so nothing is lost.
+        assert_eq!(pipeline["expired_captures_unsaved"], 0);
+    }
+}
+
+#[tokio::test]
+async fn an_idle_worker_cleans_up_once_a_minute_and_again_after_a_failure() {
+    let f = fixture().await;
+    let job = f.worker.submit(request(&f)).await.unwrap().id;
+    let expire = || async {
+        sqlx::query("UPDATE memory_job_events SET created_at=now()-interval '31 days'")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    };
+    let events = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM memory_job_events WHERE job_id=$1")
+            .bind(job)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+    };
+    // Nothing to claim, so every check below is an idle one.
+    sqlx::query("UPDATE memory_jobs SET available_at=now()+interval '1 day'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    expire().await;
+    assert!(events().await > 0);
+    assert!(f.worker.claim().await.unwrap().is_none());
+    assert_eq!(events().await, 0);
+    sqlx::query(
+        "INSERT INTO memory_job_events(job_id,revision,state,checkpoint) VALUES($1,99,'queued',0)",
+    )
+    .bind(job)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    expire().await;
+    // The next checks, also by a clone, leave the table alone until it is due.
+    assert!(f.worker.clone().claim().await.unwrap().is_none());
+    assert_eq!(events().await, 1);
+    *f.worker.swept.lock().unwrap() = None;
+    // A cleanup that failed is due again at the next check.
+    sqlx::query("ALTER TABLE memory_job_events RENAME TO hidden_job_events")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(f.worker.claim().await.is_err());
+    sqlx::query("ALTER TABLE hidden_job_events RENAME TO memory_job_events")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(f.worker.claim().await.unwrap().is_none());
+    assert_eq!(events().await, 0);
+}

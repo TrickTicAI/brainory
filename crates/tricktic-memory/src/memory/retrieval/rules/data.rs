@@ -2,6 +2,7 @@
 //! only from current authorized versions; tags and themes hold no text.
 use super::*;
 use memory_protocol::Uuid;
+use sqlx::Row;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Setting {
@@ -164,12 +165,13 @@ pub(in crate::memory::retrieval) async fn add_to_receipt(
     a: &mut Access,
     receipt: Uuid,
     items: &[(String, i64)],
+    section: &str,
 ) -> Result<bool> {
     let ids: Vec<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
     let revisions: Vec<i64> = items.iter().map(|(_, r)| *r).collect();
     let updated = sqlx::query(
         "UPDATE memory_retrieval_receipts r SET selection=coalesce(r.selection,'[]'::jsonb)||coalesce(( \
-           SELECT jsonb_agg(jsonb_build_object('id',v.id,'revision',v.revision) ORDER BY x.n) \
+           SELECT jsonb_agg(jsonb_build_object('id',v.id,'revision',v.revision,'section',$7::text) ORDER BY x.n) \
            FROM unnest($4::text[],$5::bigint[]) WITH ORDINALITY AS x(id,revision,n) \
            JOIN memory_item_versions v ON v.tenant_id=$6 AND v.binding_id=r.binding_id AND v.id=x.id AND v.revision=x.revision \
            WHERE NOT EXISTS(SELECT 1 FROM memory_item_erasure_fences f WHERE f.tenant_id=v.tenant_id AND f.lineage_id=v.lineage_id)),'[]'::jsonb) \
@@ -181,8 +183,56 @@ pub(in crate::memory::retrieval) async fn add_to_receipt(
     .bind(&ids)
     .bind(&revisions)
     .bind(a.scope.tenant_id)
+    .bind(section)
     .execute(&mut *a.tx)
     .await?
     .rows_affected();
     Ok(updated == 1)
+}
+
+/// Recheck both cached and newly ranked entries in the transaction that adds
+/// them to the receipt. Neither a score nor a theme grants access.
+pub(super) async fn current(
+    a: &mut Access,
+    q: &Recall,
+    ids: &[&str],
+) -> Result<std::collections::HashMap<String, Record>> {
+    let sql = format!(
+        "{VISIBLE} AND v.id=ANY($4) AND v.is_latest AND v.recorded_until IS NULL
+        AND v.status='active' AND NOT v.payload ? 'durable_instruction'
+        AND NOT EXISTS (SELECT 1 FROM memory_rule_current_tags t WHERE t.binding_id=$2
+            AND t.lineage_id=v.lineage_id AND $5=ANY(t.themes))
+        AND NOT EXISTS (SELECT 1 FROM memory_rule_sections s WHERE s.binding_id=$2
+            AND s.state='accepted' AND s.accepted_members @> jsonb_build_array(jsonb_build_object('lineage_id',v.lineage_id::text)))
+        AND NOT EXISTS (SELECT 1 FROM memory_item_derivations d JOIN memory_item_erasure_fences e
+            ON e.tenant_id=d.tenant_id AND e.lineage_id=d.parent WHERE d.tenant_id=$1 AND d.child=v.lineage_id)
+        AND NOT EXISTS (SELECT 1 FROM memory_item_sources x LEFT JOIN memory_item_erasure_fences e
+            ON e.tenant_id=x.tenant_id AND e.source_incarnation=x.incarnation_id
+            WHERE x.tenant_id=$1 AND x.item_id=v.id AND (x.payload IS NULL OR x.payload->>'deleted_at' IS NOT NULL
+                OR x.payload->>'revoked'='true' OR x.payload#>>'{{metadata,revoked}}'='true'
+                OR x.payload#>>'{{metadata,deleted}}'='true' OR e.lineage_id IS NOT NULL))"
+    );
+    let mut authorized = std::collections::HashMap::new();
+    let at = OffsetDateTime::now_utc();
+    for row in sqlx::query(&sql)
+        .bind(a.scope.tenant_id)
+        .bind(a.scope.binding_id)
+        .bind(&a.scope.sensitivities)
+        .bind(ids)
+        .bind(EVERY)
+        .fetch_all(&mut *a.tx)
+        .await?
+    {
+        let record: Record = serde_json::from_value(row.try_get("payload")?)?;
+        if a.authorize_record(&record).is_ok()
+            && domain::policy::recallable(&record, &selection(q, &a.scope), at)
+            && (q.allowed_sensitivities.is_empty()
+                || q.allowed_sensitivities.contains(&record.sensitivity))
+            && !automatic::duplicate(&record, &q.instruction_fingerprints)
+            && !automatic::foreign(&record, q, &a.scope)
+        {
+            authorized.insert(record.id.clone(), record);
+        }
+    }
+    Ok(authorized)
 }

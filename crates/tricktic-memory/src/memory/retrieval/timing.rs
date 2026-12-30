@@ -8,6 +8,15 @@ mod details;
 pub(in crate::memory) mod test_clock;
 pub(in crate::memory) use details::{cache, measure, snapshot_started, transition, Change, Detail};
 
+/// The present, against which a memory's validity is held. A test can move it.
+pub(super) fn now() -> time::OffsetDateTime {
+    #[cfg(test)]
+    if let Ok(now) = test_clock::NOW.try_with(|now| *now.lock().unwrap()) {
+        return now;
+    }
+    time::OffsetDateTime::now_utc()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::memory) enum Stage {
     Observation,

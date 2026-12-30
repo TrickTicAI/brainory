@@ -8,7 +8,7 @@ const NEW: &str =
     "Deploys of the worker service run from the release pipeline on host beta-2 through ship.sh.";
 const OTHER: &str = "Deploys of the worker service run from the release pipeline and are announced in the release channel.";
 
-async fn memory(f: &Fixture, kind: &str, title: &str, content: &str) -> Record {
+pub(super) async fn memory(f: &Fixture, kind: &str, title: &str, content: &str) -> Record {
     let mut record = f.record.clone();
     record.kind = kind.into();
     record.title = title.into();
@@ -175,6 +175,35 @@ async fn a_fact_that_contradicts_nothing_is_saved_as_it_would_have_been() {
     }
 }
 
+/// EX-290: the replacement would carry more than 200 sources. The check never
+/// costs a fact, so it is saved once and nothing is judged again.
+#[tokio::test]
+async fn a_contradicted_memory_with_a_full_source_list_does_not_trap_the_fact() {
+    if skip() {
+        return;
+    }
+    let f = Fixture::new().await;
+    let old = memory(&f, "semantic", "Deploy route", OLD).await;
+    super::source_limit::fill(&f, &old.id, 200).await;
+    // A midband fact records the outcome of its check on the saved memory.
+    let c = consolidate(&f, 0.6).await;
+    *f.fake.quality.lock().unwrap() = votes("contradicts", 0.9);
+    judge(&f).await;
+    let calls = f.fake.calls.load(Ordering::SeqCst);
+    judge(&f).await;
+    assert_eq!(f.fake.calls.load(Ordering::SeqCst), calls);
+    let (state, _, result, _) = status(&f, &c.id).await;
+    assert_eq!(state, "promoted");
+    let (saved, _) = head(&f, c.proposal.record.lineage_id).await;
+    assert_eq!(Some(saved.id.as_str()), result.as_deref());
+    assert_eq!(
+        saved.metadata["automatic_decision"]["conflict_check"]["outcome"],
+        "source_limit"
+    );
+    let (kept, versions) = head(&f, old.lineage_id).await;
+    assert_eq!((kept.id, versions), (old.id, 1));
+}
+
 #[tokio::test]
 async fn a_compared_memory_that_changed_since_is_not_replaced() {
     if skip() {
@@ -285,6 +314,140 @@ async fn long_session_conflict_check_settles_in_one_pass_and_restores_runtime_he
         assert_eq!(f.count("memory_waiting_saves").await, 0);
         assert_eq!(runtime_status(&f).await, StatusCode::NO_CONTENT);
     }
+}
+
+/// EX-295: this save takes the project's row before it reads anything, so its memory
+/// carries the number of the writer it waited for and not the one from before. The previous
+/// release took the row only at the end; for it the trigger waits (`retrieval/tests/saved_at.rs`).
+#[tokio::test]
+async fn a_fact_saved_without_its_judge_carries_the_number_it_waited_for() {
+    if skip() {
+        return;
+    }
+    let f = Fixture::new().await;
+    let c = {
+        memory(&f, "semantic", "Deploy route", OLD).await;
+        consolidate(&f, 0.9).await
+    };
+    sqlx::query(
+        "UPDATE memory_learning_queue SET expires_at=clock_timestamp()-interval '1 second'",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut other = f.pool.begin().await.unwrap();
+    let (pid, number): (i32, i64) = sqlx::query_as(
+        "UPDATE memory_item_store_state SET snapshot_revision=snapshot_revision+5
+         WHERE binding_id=$1 RETURNING pg_backend_pid(),snapshot_revision",
+    )
+    .bind(f.scope.binding_id)
+    .fetch_one(&mut *other)
+    .await
+    .unwrap();
+    let save = f.worker.dispatch_learning();
+    let commit = async { other.commit().await.unwrap() };
+    let (saved, ()) = crate::db::scratch::once_waiting(&f.pool, pid, save, commit).await;
+    saved.unwrap();
+    assert_eq!(status(&f, &c.id).await.0, "promoted");
+    let at: Option<i64> = sqlx::query_scalar(
+        "SELECT saved_at_snapshot FROM memory_item_versions WHERE lineage_id=$1 AND is_latest",
+    )
+    .bind(c.proposal.record.lineage_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(at, Some(number));
+}
+
+/// EX-295: every writer locks the project first and the proposal second. This save did it
+/// the other way round, so a change of the same proposal in that moment was a deadlock, and
+/// since the migration's trigger locks the project inside the save, its end was a rejected
+/// proposal. Now the save waits for the project before it holds anything.
+#[tokio::test]
+async fn a_change_of_the_proposal_during_a_save_without_its_judge_is_no_deadlock() {
+    if skip() {
+        return;
+    }
+    let f = Fixture::new().await;
+    memory(&f, "semantic", "Deploy route", OLD).await;
+    let c = consolidate(&f, 0.9).await;
+    sqlx::query(
+        "UPDATE memory_learning_queue SET expires_at=clock_timestamp()-interval '1 second'",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut other = f.pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM memory_item_store_state WHERE binding_id=$1 FOR UPDATE",
+    )
+    .bind(f.scope.binding_id)
+    .fetch_one(&mut *other)
+    .await
+    .unwrap();
+    let change = async {
+        let changed = sqlx::query(
+            "UPDATE memory_write_candidates SET revision=revision+1 WHERE binding_id=$1 AND id=$2",
+        )
+        .bind(f.scope.binding_id)
+        .bind(&c.id)
+        .execute(&mut *other)
+        .await;
+        // Postgres ends either side of a deadlock; both ends are wrong here.
+        match changed {
+            Ok(changed) => {
+                other.commit().await.unwrap();
+                Ok(changed.rows_affected())
+            }
+            Err(error) => {
+                other.rollback().await.unwrap();
+                Err(error.to_string())
+            }
+        }
+    };
+    let save = f.worker.dispatch_learning();
+    let (saved, changed) = crate::db::scratch::once_waiting(&f.pool, pid, save, change).await;
+    let rejected: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM memory_write_reviews WHERE candidate_id=$1 AND action='rejected'",
+    )
+    .bind(&c.id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let end = status(&f, &c.id).await.0;
+    assert_eq!(
+        (saved.is_ok(), changed, end.as_str(), rejected),
+        (true, Ok(1), "promoted", 0)
+    );
+    assert_eq!(current_with(&f, "beta-2").await, 1);
+}
+
+/// EX-295: after a save that failed, the rejection takes the project first too. The database
+/// itself says whether this transaction holds the project's row when it rejects the proposal.
+#[tokio::test]
+async fn a_rejection_after_a_failed_save_takes_the_project_first() {
+    if skip() {
+        return;
+    }
+    let f = Fixture::new().await;
+    memory(&f, "semantic", "Deploy route", OLD).await;
+    let c = consolidate(&f, 0.9).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_project_first() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+            IF NEW.status<>'rejected' THEN RAISE EXCEPTION 'this save fails'; END IF;
+            IF NOT EXISTS(SELECT 1 FROM memory_item_store_state s WHERE s.binding_id=NEW.binding_id
+                AND s.xmax=pg_current_xact_id()::xid)
+            THEN RAISE EXCEPTION 'the project is not held'; END IF;
+            RETURN NEW; END $$;
+         CREATE TRIGGER test_project_first BEFORE UPDATE ON memory_write_candidates
+            FOR EACH ROW EXECUTE FUNCTION test_project_first();
+         UPDATE memory_learning_queue SET expires_at=clock_timestamp()-interval '1 second'",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    f.worker.dispatch_learning().await.unwrap();
+    assert_eq!(status(&f, &c.id).await.0, "rejected");
 }
 
 #[tokio::test]

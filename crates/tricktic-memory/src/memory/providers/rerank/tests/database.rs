@@ -673,10 +673,12 @@ async fn second_corpus_change_reuses_scoped_scores_after_fresh_authorization() {
     f.configure().await;
     let pool = f.pool.clone();
     let binding = f.scope.binding_id;
+    let ids: Vec<String> = f.records.iter().map(|r| r.id.clone()).collect();
     let changes = Arc::new(AtomicUsize::new(0));
     let hook = Arc::new(move |stage| {
         let pool = pool.clone();
         let changes = changes.clone();
+        let ids = ids.clone();
         Box::pin(async move {
             let expected = match stage {
                 Stage::CandidateReadmission => 0,
@@ -687,8 +689,11 @@ async fn second_corpus_change_reuses_scoped_scores_after_fresh_authorization() {
                 .compare_exchange(expected, expected + 1, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                sqlx::query("UPDATE memory_item_store_state SET snapshot_revision=snapshot_revision+1 WHERE binding_id=$1")
-                    .bind(binding).execute(&pool).await.unwrap();
+                // EX-295: a moved number alone repeats nothing, so each write changes
+                // a candidate: it is marked stale. Its revision stays, and with it
+                // the score that is paid for.
+                sqlx::query("WITH mark AS (INSERT INTO memory_maintenance_evidence(id,binding_id,item_id,item_revision,action,evidence) VALUES(gen_random_uuid(),$1,$2,1,'stale','{}')) UPDATE memory_item_store_state SET snapshot_revision=snapshot_revision+1 WHERE binding_id=$1")
+                    .bind(binding).bind(&ids[expected]).execute(&pool).await.unwrap();
             }
         }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
     });
@@ -714,6 +719,89 @@ async fn second_corpus_change_reuses_scoped_scores_after_fresh_authorization() {
     .await
     .unwrap();
     assert_eq!(attempts, vec![3]);
+}
+
+/// EX-295: a moved number alone repeats nothing, another reranker or another limit
+/// does. Each comes after the scores are in.
+#[tokio::test]
+async fn a_changed_reranker_or_limit_in_the_middle_ranks_again() {
+    use crate::memory::retrieval::timing::{self, Stage};
+    use std::sync::{atomic::AtomicBool, Arc};
+    for (change, repeated) in [("health", 0), ("assignment", 1), ("limit", 1)] {
+        let f = Arc::new(Fixture::new().await);
+        f.configure().await;
+        let (writer, done) = (f.clone(), Arc::new(AtomicBool::new(false)));
+        let hook = Arc::new(move |stage| {
+            let (f, done) = (writer.clone(), done.clone());
+            Box::pin(async move {
+                if stage != Stage::PostRerankAuthorization || done.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let set = match change {
+                    "health" => "active_checked_at=clock_timestamp()",
+                    "assignment" => "revision=revision+1,active_revision=active_revision+1",
+                    _ => {
+                        let observations = [(true, 0.8), (true, 0.9), (false, 0.1), (false, 0.2)]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (expected, score))| CalibrationObservation {
+                                case_id: format!("changed-{i}"),
+                                expected,
+                                score,
+                                latency_ms: 1,
+                            })
+                            .collect();
+                        let calibration = CalibrationRequest {
+                            model: local_model(false),
+                            fixture_sha256: "d".repeat(64),
+                            fixture_revision: "changed-in-the-middle".into(),
+                            observations,
+                        };
+                        f.ok("POST", "/calibrations", 0, json!(calibration)).await;
+                        return;
+                    }
+                };
+                sqlx::query(&format!("UPDATE memory_provider_assignments SET {set} WHERE binding_id=$1 AND surface='memory.rerank'"))
+                    .bind(f.scope.binding_id).execute(&f.pool).await.unwrap();
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        });
+        let q = memory_protocol::memory::retrieval::Recall {
+            query: "Synthetic deploy".into(),
+            ..Default::default()
+        };
+        let before = f.fake.calls.load(Ordering::SeqCst);
+        let number = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT snapshot_revision FROM memory_item_store_state WHERE binding_id=$1",
+            )
+            .bind(f.scope.binding_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+        };
+        let searched = number().await;
+        let _clock = timing::test_clock::pause().await;
+        let reply = timing::TEST_STAGE
+            .scope(hook, f.retrieval().recall(&f.scope, &f.fence, q, false))
+            .await
+            .unwrap();
+        tokio::time::resume();
+        assert!(number().await > searched, "{change} moves the number");
+        assert_eq!(reply["reranking"]["applied"], true, "{change}");
+        assert_eq!(
+            f.fake.calls.load(Ordering::SeqCst),
+            before + 1 + repeated,
+            "{change}"
+        );
+        let attempts: i32 = sqlx::query_scalar(
+            "SELECT (timing->>'attempts')::int FROM memory_recall_observations WHERE binding_id=$1",
+        )
+        .bind(f.scope.binding_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(attempts as usize, 1 + repeated, "{change}");
+    }
 }
 
 #[tokio::test]
@@ -758,7 +846,7 @@ async fn scoped_incumbent_timeout_keeps_lexical_results_and_marks_receipt() {
 }
 
 #[tokio::test]
-async fn mem187_one_quota_refusal_is_asked_again_and_scores() {
+async fn mem282_dispatched_quota_is_final_even_if_a_second_call_would_score() {
     let f = Fixture::new().await;
     f.configure().await;
     f.fake.quota.store(1, Ordering::SeqCst);
@@ -771,17 +859,25 @@ async fn mem187_one_quota_refusal_is_asked_again_and_scores() {
         .recall(&f.scope, &f.fence, q, false)
         .await
         .unwrap();
-    assert_eq!(reply["reranking"]["applied"], true);
-    assert!(reply.get("reranker_unavailable").is_none());
+    assert_eq!(reply["reranking"]["applied"], false);
+    assert_eq!(reply["reranker_unavailable"]["class"], "quota");
     let attempts = reply["reranking"]["attempts"].as_array().unwrap();
     assert_eq!(
         attempts
             .iter()
             .filter(|a| a["surface"] == "memory.rerank")
             .count(),
-        2,
-        "the refused call and the one that scored"
+        1,
+        "no second effect after a dispatched refusal"
     );
+    let dispatched: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM memory_provider_usage WHERE binding_id=$1 AND surface='memory.rerank' AND purpose='recall' AND dispatched_at IS NOT NULL",
+    )
+    .bind(f.scope.binding_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(dispatched, 1);
     let reliability: Value = sqlx::query_scalar(
         "SELECT timing->'reliability' FROM memory_recall_observations WHERE binding_id=$1",
     )
@@ -789,8 +885,8 @@ async fn mem187_one_quota_refusal_is_asked_again_and_scores() {
     .fetch_one(&f.pool)
     .await
     .unwrap();
-    assert_eq!(reliability["reranker"], "scored");
-    assert_eq!(reliability["retried"], 1);
+    assert_eq!(reliability["reranker"], "failed");
+    assert_eq!(reliability["retried"], 0);
 }
 
 #[tokio::test]
@@ -838,7 +934,7 @@ async fn mem187_reranker_out_of_quota_is_one_stated_and_counted_outcome_for_both
         assert_eq!(outcome.as_deref(), Some("degraded"));
         assert_eq!(reliability["cause"], "provider_quota");
         assert_eq!(reliability["class"], "quota");
-        assert_eq!(reliability["retried"], 1);
+        assert_eq!(reliability["retried"], 0);
     }
 }
 
@@ -869,7 +965,8 @@ async fn mem187_recorded_provider_answers_give_the_same_lookup_without_the_provi
         .recall(&f.scope, &f.fence, ask("Synthetic deploy"), false)
         .await
         .unwrap();
-    assert_eq!(first["reranking"]["applied"], true);
+    let ranking = &first["reranking"];
+    assert_eq!(ranking["applied"], true, "{ranking}");
     let asked = f.fake.calls.load(Ordering::SeqCst);
     assert!(asked >= 1);
     // A refused call is not kept: replaying it fails as not recorded.
@@ -1278,4 +1375,33 @@ async fn calibrated_threshold_only_orders_deliberate_recall() {
             "unavailable reranking retains fallback"
         );
     }
+}
+
+/// EX-298: a refused ranking frees no slot, so it wakes no waiting lookup.
+#[tokio::test]
+async fn a_ranking_refused_for_a_full_limit_wakes_no_other_lookup() {
+    let f = Fixture::new().await;
+    f.configure().await;
+    // The account's only slot is taken by a call of another lookup.
+    sqlx::query("UPDATE memory_provider_policies SET policy=jsonb_set(policy,'{limits,concurrency}','1') WHERE tenant_id=$1")
+        .bind(f.scope.tenant_id).execute(&f.pool).await.unwrap();
+    sqlx::query("INSERT INTO memory_provider_usage(id,tenant_id,binding_id,actor_id,surface,assignment_revision,assignment,state,purpose,requests_reserved,reserved_microusd,lineages,incarnations,expires_at) VALUES($1,$2,$3,$4,'memory.rerank',1,'{}','dispatched','recall',1,0,'{}','{}',clock_timestamp()+interval '10 minutes')")
+        .bind(Uuid::new_v4()).bind(f.scope.tenant_id).bind(f.scope.binding_id).bind(f.scope.actor_id)
+        .execute(&f.pool).await.unwrap();
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+    let mut waits = std::pin::pin!(f.service.providers.slot_freed(f.scope.tenant_id, until));
+    let result = tokio::select! {
+        biased;
+        () = &mut waits => panic!("woken without a freed slot"),
+        result = f.rank(Purpose::Replay) => result,
+    };
+    // The last step of the refused call may have woken it as well.
+    tokio::select! {
+        biased;
+        () = &mut waits => panic!("woken without a freed slot"),
+        () = std::future::ready(()) => {}
+    }
+    let attempts = json!(result.unwrap().report);
+    assert!(attempts.to_string().contains("busy"), "{attempts}");
+    assert_eq!(f.fake.calls.load(Ordering::SeqCst), 0);
 }

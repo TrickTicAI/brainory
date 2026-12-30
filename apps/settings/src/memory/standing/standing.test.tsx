@@ -127,7 +127,8 @@ const row = async (text: string) => (await screen.findByText(text)).closest('li'
 describe('the standing instructions page', () => {
   it('lists every instruction with its scope, whichever project the menu has picked', async () => {
     open()
-    await screen.findByRole('heading', { name: 'Instructions (2)' })
+    // The first page of the file loads the screens' code; under a parallel suite that exceeds the 1 s default.
+    await screen.findByRole('heading', { name: 'Instructions (2)' }, { timeout: 15_000 })
     expect(within(await row('End every report with the next step.')).getByText('Every project')).toBeTruthy()
     const alpha = await row('Use UTC in logs.')
     expect(within(alpha).getByText('alpha')).toBeTruthy()
@@ -135,7 +136,7 @@ describe('the standing instructions page', () => {
     // Off account-wide; alpha also keeps its own switch, which this page names.
     expect(within(screen.getByRole('heading', { name: 'Delivery' }).closest('section')!).getByText('Off')).toBeTruthy()
     expect(screen.getByText(/keeps its own setting: off/).textContent).toContain('alpha')
-  })
+  }, 20_000)
 
   it('turns delivery on for every project with one switch on the owner memory', async () => {
     const { writes } = open()

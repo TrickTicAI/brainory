@@ -50,7 +50,34 @@ export interface Activity {
   revision?: string | number
   allowed_actions?: string[]
 }
+export interface BriefingEvidence {
+  selected: number
+  shown: number
+  omitted: number
+  unknown_items: number
+  sections: Record<string, { selected: number; shown: number; unknown: number }>
+  receipts: number
+  confirmed: number
+  unknown_receipts: number
+  confirmed_empty: number
+  confirmation_coverage: number | null
+  helpful: number
+  mixed: number
+  unhelpful: number
+  unrated: number
+  rating_coverage: number | null
+  briefings: number
+  passed: number
+  failed: number
+  unknown_outcomes: number
+  outcome_coverage: number | null
+  checker_enabled: boolean
+  judged: number
+  retrieval_sample: string | null
+  missing_grade_telemetry: boolean
+}
 export interface Scoreboard {
+  automatic_briefing?: BriefingEvidence
   window: {
     generated_at: string
     window_start: string

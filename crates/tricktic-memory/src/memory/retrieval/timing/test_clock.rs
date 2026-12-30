@@ -12,3 +12,8 @@ pub(in crate::memory) async fn pause() -> std::sync::mpsc::Sender<()> {
     tokio::time::pause();
     release
 }
+
+tokio::task_local! {
+    /// The present of one recall, for a memory whose time runs out during it.
+    pub(in crate::memory) static NOW: std::sync::Arc<std::sync::Mutex<time::OffsetDateTime>>;
+}

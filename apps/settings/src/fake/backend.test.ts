@@ -189,6 +189,19 @@ describe('accounts', () => {
     expect((await api.accounts()).find(account => account.provider === 'openrouter')?.state).toBe('connected')
   })
 
+  it('offers the cheaper Ranking model beside the one in use and switches only when it is applied', async () => {
+    const { api } = open('working')
+    const [full, lite] = ['voyageai/rerank-3', 'voyageai/rerank-3-lite']
+    const ranking = async () => (await api.roles()).find(role => role.role === 'ranking')!
+    const before = await ranking()
+    expect(before.choices.flatMap(group => group.models.map(model => model.name))).toEqual([full, lite])
+    expect(before.applied?.choice).toBe(choiceOf(full))
+    await api.draftRole('ranking', choiceOf(lite))
+    await api.testRole('ranking')
+    expect((await ranking()).applied?.choice).toBe(choiceOf(full))
+    expect((await api.applyRole('ranking')).config.applied?.choice).toBe(choiceOf(lite))
+  })
+
   it('leaves the roles of a removed account on their model, failing with the reason', async () => {
     const { api } = open('working')
     expect((await api.removeAccount('claude-subscription')).account.state).toBe('not_connected')

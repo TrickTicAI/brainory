@@ -2,7 +2,7 @@
 pub use crate::memory::retrieval::automatic::PRECISION_FLOOR;
 use serde_json::{json, Value};
 
-pub const DEFINITIONS_VERSION: &str = "memory.scorecard/v8";
+pub const DEFINITIONS_VERSION: &str = "memory.scorecard/v9";
 /// Legacy display metadata retained for old clients; not a confidence margin.
 pub const MAX_MARGIN: f64 = 0.15;
 pub const WINDOW_DAYS: u64 = 7;
@@ -98,7 +98,7 @@ pub fn evidence(inputs: &Value) -> Value {
         "lookups":number(&daily["rerank"],"lookups"),
         "rerank_timeouts":number(&daily["rerank"],"timeouts"),
         "judged_7d":Verdicts::from(&inputs["judged_7d"]).json(),
-        "injection_7d":{"injected":number(injection,"injected"),"verdicts":Verdicts::from(injection).json(),
+        "injection_7d":{"unknown_receipts":injection["unknown_receipts"],"injected":number(injection,"injected"),"verdicts":Verdicts::from(injection).json(),
             "distinct_items":injection["distinct_items"],"distinct_sessions":injection["distinct_sessions"],"missing_session_items":injection["missing_session_items"]},
         "report_release":env!("MEMORY_BUILD_COMMIT"),
         "causal_score":causal_score(inputs),
@@ -125,7 +125,7 @@ pub fn injection(e: &Value) -> Value {
         && decided + verdicts.cant_tell <= injected
         && (decided >= minimum_sample() as f64 || decided == injected);
     let margin: Option<f64> = None;
-    json!({"window_days":WINDOW_DAYS,"injected":injected,"checked":decided+verdicts.cant_tell,
+    json!({"window_days":WINDOW_DAYS,"unknown_receipts":e["injection_7d"]["unknown_receipts"],"injected":injected,"checked":decided+verdicts.cant_tell,
         "decided":decided,"cant_tell":verdicts.cant_tell,"unchecked":(injected-decided-verdicts.cant_tell).max(0.0),
         "coverage":share(decided,injected),"assessed_precision":verdicts.helped(),
         "count_unit":"item_delivery","distinct_items":e["injection_7d"]["distinct_items"],
@@ -233,7 +233,7 @@ pub fn pooled(parts: &[Value]) -> Option<Value> {
         "sessions":sum("sessions"),"deliberate_sessions":sum("deliberate_sessions"),
         "internal_recalls":sum("internal_recalls"),"lookups":sum("lookups"),"rerank_timeouts":sum("rerank_timeouts"),
         "judged_7d":judged.json(),
-        "injection_7d":{"distinct_items":null,"distinct_sessions":null,"missing_session_items":null,"injected":parts.iter().map(|p| number(&p["injection_7d"],"injected")).sum::<f64>(),"verdicts":injected.json()},
+        "injection_7d":{"unknown_receipts":parts.iter().map(|p| number(&p["injection_7d"],"unknown_receipts")).sum::<f64>(),"distinct_items":null,"distinct_sessions":null,"missing_session_items":null,"injected":parts.iter().map(|p| number(&p["injection_7d"],"injected")).sum::<f64>(),"verdicts":injected.json()},
         "causal_score":(!causal.is_empty()).then(|| causal.iter().sum::<f64>()/causal.len() as f64),
         "causal_projects":causal.len(),"causal_headline":headline,
         "improvement":sum("improvement")/parts.len() as f64}),

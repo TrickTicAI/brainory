@@ -98,7 +98,12 @@ pub struct Worker {
     safety: Option<Arc<crate::memory::safety::Settings>>,
     /// How long a claim or renewal holds a job. Always `LEASE` outside tests.
     lease: std::time::Duration,
+    /// When this worker and its clones last ran the cleanup in `sweep`.
+    swept: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
+/// Workers look for a job every half second. The cleanup reads every retained
+/// job and event, so on each of those checks it kept a CPU busy finding nothing.
+const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 /// A crashed worker's job is reclaimable this long after its last renewal.
 const LEASE: std::time::Duration = std::time::Duration::from_secs(30);
 /// EX-228: how long storage errors may last before an in-flight call ends.
@@ -139,6 +144,7 @@ impl Worker {
             registry: Arc::new(registry),
             safety: None,
             lease: LEASE,
+            swept: Arc::default(),
         }
     }
     /// For tests whose subject is not lease expiry: a lease no host load can

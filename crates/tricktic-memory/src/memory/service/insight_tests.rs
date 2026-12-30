@@ -71,6 +71,10 @@ async fn receipt(o: &Owner, r: Receipt<'_>) -> Uuid {
         .bind(id).bind(o.scope.binding_id).bind(o.scope.actor_id).bind(r.purpose).bind(json!(selection))
         .bind(r.session).bind(r.hook).bind(r.traffic).bind(r.purpose == "recall").bind(r.minutes_ago as i32)
         .execute(&o.pool).await.unwrap();
+    if r.hook {
+        sqlx::query("UPDATE memory_retrieval_receipts SET confirmed_at=created_at,emitted_positions=ARRAY(SELECT generate_series(1,jsonb_array_length(selection))) WHERE id=$1")
+            .bind(id).execute(&o.pool).await.unwrap();
+    }
     id
 }
 async fn label(o: &Owner, receipt: Uuid, item: &(String, String, i64), source: &str, signal: &str) {
@@ -681,4 +685,147 @@ async fn reference_refresh_is_offered_only_when_a_worker_is_bound() {
             .contains(&root.to_string_lossy().to_string()),
         "checkout paths stay private"
     );
+}
+
+#[tokio::test]
+async fn briefing_credit_needs_output_and_independent_evidence() {
+    let o = owner("project").await;
+    let a = item(&o, "Shown fixture").await;
+    let b = item(&o, "Omitted fixture").await;
+    let sid = Uuid::new_v4();
+    session(&o, sid, None, false).await;
+    let id = receipt(
+        &o,
+        Receipt {
+            purpose: "recall",
+            traffic: None,
+            session: Some(sid),
+            hook: true,
+            items: &[&a, &b],
+            minutes_ago: 15,
+        },
+    )
+    .await;
+    sqlx::query("UPDATE memory_retrieval_receipts SET emitted_positions=ARRAY[1] WHERE id=$1")
+        .bind(id)
+        .execute(&o.pool)
+        .await
+        .unwrap();
+    label(&o, id, &a, "implicit.v2", "positive").await;
+    label(&o, id, &a, "repeat_recall.v1", "positive").await;
+    label(&o, id, &b, "explicit.v1", "positive").await;
+    let votes: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM memory_feedback_votes WHERE receipt_id=$1")
+            .bind(id)
+            .fetch_one(&o.pool)
+            .await
+            .unwrap();
+    assert_eq!(votes, 0);
+    let task = Uuid::new_v4();
+    sqlx::query("INSERT INTO memory_causal_ab_tasks(binding_id,actor_id,session_id,task_key,task_kind) VALUES($1,$2,$3,$4,'task')")
+        .bind(o.scope.binding_id).bind(o.scope.actor_id).bind(sid).bind(task).execute(&o.pool).await.unwrap();
+    for source in ["client", "board"] {
+        sqlx::query("INSERT INTO memory_causal_ab_outcomes(id,binding_id,actor_id,session_id,task_key,kind,value,source,idempotency_key,request_digest,observed_at) VALUES($1,$2,$3,$4,$5,'completion','pass',$6,$6,'fixture',clock_timestamp())")
+            .bind(Uuid::new_v4()).bind(o.scope.binding_id).bind(o.scope.actor_id).bind(sid).bind(task).bind(source).execute(&o.pool).await.unwrap();
+        let verified = i64::from(source == "board");
+        if verified == 1 {
+            label(&o, id, &a, "explicit.v1", "negative").await;
+        }
+        let (status, s) = get(&o, "/api/v1/memory/scoreboard", "").await;
+        assert_eq!(status, StatusCode::OK);
+        let b = &s["automatic_briefing"];
+        assert_eq!(b["shown"], 1);
+        assert_eq!(b["omitted"], 1);
+        assert_eq!(b["helpful"], 0);
+        assert_eq!(b["unhelpful"], verified);
+        assert_eq!(b["passed"], verified);
+        assert_eq!(b["unknown_outcomes"], 1 - verified);
+        assert_eq!(b["rating_coverage"], verified as f64);
+        assert_eq!(b["outcome_coverage"], verified as f64);
+        assert_eq!(s["usefulness"]["positive"], 0);
+        assert_eq!(s["usefulness"]["unknown"], 1 - verified);
+    }
+    let rows = page_rows(
+        &o,
+        "/api/v1/memory/injections",
+        "injections",
+        "delivery=hook".into(),
+    )
+    .await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["memory_item_id"], a.1);
+}
+
+#[tokio::test]
+async fn briefing_warnings_reconcile_only_affected_evidence_and_keep_history() {
+    let (pool, _scratch) = crate::db::scratch::ScratchDatabase::migrated("briefingwarnings").await;
+    let o = super::ade_routes_tests::owner_with_pool(pool, "project").await;
+    sqlx::query("UPDATE memory_usefulness_grading SET enabled=false WHERE singleton")
+        .execute(&o.pool)
+        .await
+        .unwrap();
+    let quiet = [
+        "usefulness_judge_stalled",
+        "judge_latency_over_one_hour",
+        "retrieval_insufficient_cases",
+        "retrieval_no_data",
+        "injection_low_precision",
+        "background_model_stalled",
+    ];
+    let active = [
+        "promotion_audit_unavailable",
+        "recall_failure_rate_high",
+        "embedding_failure_rate_high",
+    ];
+    for code in quiet
+        .into_iter()
+        .chain(active)
+        .chain(["capture_save_needs_review"])
+    {
+        sqlx::query("INSERT INTO memory_quality_alarms(binding_id,code,active) VALUES($1,$2,true) ON CONFLICT(binding_id,code) DO UPDATE SET active=true")
+            .bind(o.scope.binding_id).bind(code).execute(&o.pool).await.unwrap();
+    }
+    let h = get(&o, "/api/v1/memory/health", "include_diagnostics=true")
+        .await
+        .1;
+    let reasons = h["reasons"].to_string();
+    for code in active {
+        assert!(reasons.contains(code), "{code}");
+    }
+    assert!(reasons.contains("needs saving"));
+    for code in quiet {
+        assert!(!reasons.contains(code), "{code}");
+    }
+    let stored:i64=sqlx::query_scalar("SELECT count(*) FROM memory_quality_alarms WHERE binding_id=$1 AND active AND code=ANY($2)")
+        .bind(o.scope.binding_id).bind(quiet.as_slice()).fetch_one(&o.pool).await.unwrap();
+    assert_eq!(stored, quiet.len() as i64);
+    let a = item(&o, "Telemetry fixture").await;
+    let id = receipt(
+        &o,
+        Receipt {
+            purpose: "recall",
+            traffic: None,
+            session: None,
+            hook: true,
+            items: &[&a],
+            minutes_ago: 10,
+        },
+    )
+    .await;
+    // Advance the observation cutoff in this disposable fixture only.
+    sqlx::query("UPDATE memory_usefulness_grading SET enabled=true WHERE singleton")
+        .execute(&o.pool)
+        .await
+        .unwrap();
+    let missing = || {
+        sqlx::query_scalar::<_, bool>(include_str!("../quality/missing_grades.sql"))
+            .bind(o.scope.binding_id)
+            .bind(time::OffsetDateTime::now_utc() + time::Duration::hours(3))
+            .fetch_one(&o.pool)
+    };
+    assert!(!missing().await.unwrap());
+    label(&o, id, &a, "implicit.v2", "unknown").await;
+    assert!(missing().await.unwrap());
+    label(&o, id, &a, "judged.v1", "unknown").await;
+    assert!(!missing().await.unwrap());
 }

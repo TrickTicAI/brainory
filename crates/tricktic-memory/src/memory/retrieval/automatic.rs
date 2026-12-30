@@ -21,6 +21,7 @@ pub const MAX_ITEMS: usize = 3;
 /// EX-170: with a reranking model configured, a task start delivers only
 /// memories that model scored. The floors and the limit then apply.
 pub const RULE: &str = "reranked-fixed-floor-top-items/v2";
+pub(super) mod agreement;
 
 /// What the configured reranking model did for one task-start lookup.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -84,6 +85,10 @@ pub const FALLBACK_RULE: &str = "similarity-fallback-top-items/v1";
 /// similarity is at least `SIMILARITY` too. Global memory needs `GLOBAL`.
 pub const ACCEPT: f32 = 0.55 / 0.75;
 pub const AGREED: f32 = 0.49 / 0.75;
+/// Legacy project lessons without rule tags stay in ordinary task memory.
+/// Require at least the similarity already trusted during a reranker outage
+/// and a positive rerank signal. Never lower the cross-project/global bar.
+pub const STRONG_AGREEMENT: f32 = 0.40 / 0.75;
 pub const GLOBAL: f32 = 0.60 / 0.75;
 pub const SIMILARITY: f32 = 0.50;
 
@@ -106,8 +111,12 @@ pub(super) fn reranked_rejection(
     if global {
         return (score < operating_point * GLOBAL).then_some("fixed_global_floor");
     }
-    let agreed = similarity.is_some_and(|v| v >= SIMILARITY);
-    let floor = operating_point * if agreed { AGREED } else { ACCEPT };
+    let bar = match similarity {
+        Some(v) if v >= FALLBACK_SIMILARITY => STRONG_AGREEMENT,
+        Some(v) if v >= SIMILARITY => AGREED,
+        _ => ACCEPT,
+    };
+    let floor = operating_point * bar;
     (score < floor).then_some("fixed_floor")
 }
 
@@ -679,7 +688,12 @@ mod tests {
         );
         assert_eq!(reranked_rejection(false, 0.50, Some(0.50), point), None);
         assert_eq!(
-            reranked_rejection(false, 0.48, Some(0.9), point),
+            reranked_rejection(false, 0.48, Some(0.52), point),
+            Some("fixed_floor")
+        );
+        assert_eq!(reranked_rejection(false, 0.41, Some(0.54), point), None);
+        assert_eq!(
+            reranked_rejection(false, 0.39, Some(0.90), point),
             Some("fixed_floor")
         );
         // Global memory: 0.60, and similarity does not lower it.

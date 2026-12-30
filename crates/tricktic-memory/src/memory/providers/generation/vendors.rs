@@ -211,11 +211,12 @@ enum Outcome {
     /// The model finished; `text` is its answer.
     Complete,
     Refused,
+    /// EX-270: stopped at the output ceiling; `text` is the answer so far.
+    Truncated,
     /// Cut off, filtered or shaped unlike the contract. Never a judgment.
     Unusable,
 }
-/// The vendor's token counts are not read: no price is kept to turn them
-/// into a cost (ADR 0004).
+/// The provider response after extracting the structured answer.
 struct Decoded {
     model: Option<String>,
     outcome: Outcome,
@@ -293,14 +294,14 @@ impl VendorGeneration {
             prompt: prompts::prompt(r.mode),
             evidence: serde_json::to_string(&r.evidence)?,
             name: r.mode.schema_revision().replace('.', "_"),
-            schema: dialect::schema(self.vendor, schemas::schema(r.mode)),
+            schema: dialect::schema(self.vendor, r.mode),
         });
         if serde_json::to_vec(&payload)?.len() > request_payload_limit(&r) {
             return Err(Error::Invalid);
         }
         Ok(payload)
     }
-    fn decode(&self, m: &Model, body: &[u8]) -> Option<adapters::Reply> {
+    fn decode(&self, m: &Model, input: &Value, body: &[u8]) -> Option<adapters::Reply> {
         let value: Value = serde_json::from_slice(body).ok()?;
         // The benchmark can collect billed tokens without retaining prompts or outputs.
         if let (Vendor::OpenAi, Some(usage)) = (self.vendor, value.get("usage")) {
@@ -312,6 +313,10 @@ impl VendorGeneration {
                 output_tokens = usage["output_tokens"].as_u64(),
             );
         }
+        let billed_tokens = match self.vendor {
+            Vendor::Anthropic => anthropic::billed_tokens(&value),
+            _ => None,
+        };
         let d = self.vendor.decode(&value);
         // Vendors answer an alias with its dated snapshot. Anything else is a
         // substitution and reaches the registry as reported.
@@ -322,16 +327,41 @@ impl VendorGeneration {
             .is_some_and(|rest| {
                 !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
             });
+        // EX-270: a Writer answer that is cut off or over a local limit keeps
+        // its valid facts (`repair.rs`); a valid answer is never changed and
+        // no model call is added.
+        let writer = request(input).ok().filter(|r| repair::applies(r.mode));
         let value = match d.outcome {
             Outcome::Refused => json!({"output":null,"disposition":"refused"}),
             Outcome::Complete => {
-                json!({"output":serde_json::from_str::<Value>(d.text.trim()).unwrap_or(Value::Null)})
+                let mut output =
+                    serde_json::from_str::<Value>(d.text.trim()).unwrap_or(Value::Null);
+                if self.vendor == Vendor::Anthropic {
+                    anthropic::expand_formation(&mut output);
+                }
+                if let Some(r) = &writer {
+                    if let Some(fitted) = repair::fit(r, &output) {
+                        output = fitted;
+                    }
+                }
+                json!({"output":output})
+            }
+            Outcome::Truncated => {
+                let output = writer.as_ref().and_then(|r| {
+                    let mut output = repair::salvage(&d.text)?;
+                    if self.vendor == Vendor::Anthropic {
+                        anthropic::expand_formation(&mut output);
+                    }
+                    repair::fit(r, &output)
+                });
+                json!({"output":output})
             }
             Outcome::Unusable => json!({"output":null}),
         };
         Some(adapters::Reply {
             value,
             observed_model: if snapshot { m.model.clone() } else { reported },
+            billed_tokens,
             observed_revision: self.vendor.revision().into(),
             // The vendor reports tokens, not money, and the service keeps no
             // price for them: the bill is the vendor's.
@@ -379,8 +409,19 @@ impl VendorGeneration {
         Ok((endpoint.into(), Placement::SelfHosted))
     }
 }
-/// A sent request the vendor answered with an HTTP error. Only the status is
-/// read; the body can repeat request text and is discarded.
+/// HTTP status determines the transport failure and retry behavior. Only
+/// Anthropic also supplies a bounded, fixed-vocabulary diagnostic.
+async fn response_error(vendor: Vendor, response: reqwest::Response) -> Failure {
+    let mut report = http_error(response.status().as_u16(), response.headers());
+    if vendor == Vendor::Anthropic {
+        let (kind, reason) = anthropic::error_labels(response).await;
+        report.api_error = Some(kind);
+        report.check = Some(reason);
+        tracing::debug!(target: "memory_anthropic_error", error_type = kind, reason_class = reason);
+    }
+    Failure::Reported(report)
+}
+
 fn http_error(status: u16, headers: &reqwest::header::HeaderMap) -> Report {
     Report {
         class: match status {
@@ -510,7 +551,7 @@ impl Adapter for VendorGeneration {
         // The listing itself is discarded unread.
         match response.status().as_u16() {
             200 => Ok(()),
-            status => Err(Failure::Reported(http_error(status, response.headers()))),
+            _ => Err(response_error(self.vendor, response).await),
         }
     }
     async fn call(
@@ -538,7 +579,7 @@ impl Adapter for VendorGeneration {
             .map_err(transport)?;
         match response.status().as_u16() {
             200 => {}
-            status => return Err(Failure::Reported(http_error(status, response.headers()))),
+            _ => return Err(response_error(self.vendor, response).await),
         }
         if response
             .content_length()
@@ -555,7 +596,7 @@ impl Adapter for VendorGeneration {
         }
         // An answer of the wrong shape is still returned, so its usage is
         // recorded; the registry checks the decoded output independently.
-        self.decode(m, &body)
+        self.decode(m, input, &body)
             .ok_or(Failure::Reported(unreadable("json")))
     }
 }

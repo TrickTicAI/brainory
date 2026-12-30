@@ -106,6 +106,27 @@ class HookTests(AgyFixture):
         self.assertEqual(len(skipped), 2)
         self.assertTrue(all(a['query_source'] == 'skip_slash_command' for a in skipped))
 
+    def test_a_lost_briefing_is_asked_for_by_the_next_prompt_not_the_next_model_call(self):
+        from capture.state import Busy
+        from host import memory
+        def sources():
+            return [body["params"]["arguments"]["query_source"] for _, body, _ in self.requests("/mcp")]
+        self.write(request(0, "What do we know about the deploy route?"))
+        with patch.object(memory, "remember_receipt", side_effect=Busy()):
+            self.assertEqual(self.hook("PreInvocation", self.payload(self.repo, 1)), {})
+        self.assertEqual(self.hook("PreInvocation", self.payload(self.repo, 1)), {})
+        self.assertEqual(sources(), ["task_start"] * 2)
+        self.write(record(1, "MODEL", "PLANNER_RESPONSE", content="ok"), request(2, "Now check the restore of it."))
+        with patch("agy_hook.print", side_effect=BrokenPipeError(), create=True):  # Nor is one that never came out shown.
+            with self.assertRaises(ValueError):
+                self.hook("PreInvocation", self.payload(self.repo, 3))
+        self.write(record(3, "MODEL", "PLANNER_RESPONSE", content="ok"), request(4, "And now the third part."))
+        self.assertIn("Fact in global_user", self.hook("PreInvocation", self.payload(self.repo, 5))["injectSteps"][0]["ephemeralMessage"])
+        self.write(record(5, "MODEL", "PLANNER_RESPONSE", content="ok"), request(6, "And now the fourth part."))
+        self.assertEqual(self.hook("PreInvocation", self.payload(self.repo, 7)), {})
+        self.assertEqual(sources(), ["task_start"] * 6 + ["skip_task_unchanged"] * 2)
+        self.assertEqual(list((self.home / "state/task-starts").glob("*.open")), [])
+
     def test_outside_a_repository_recalls_global_memory_only(self):
         self.write(request(0, "Plan my week, please, in detail."))
         text = self.hook("PreInvocation", self.payload(self.plain, 1))["injectSteps"][0]["ephemeralMessage"]

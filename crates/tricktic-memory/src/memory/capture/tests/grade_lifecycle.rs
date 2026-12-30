@@ -16,7 +16,7 @@ async fn grade_lifecycle_accounts_for_missing_final_queue_unknown_and_exclusion(
     import_memory(&f).await;
     recall(&f).await;
     // Use the actual receipt but mark this fixture as automatic delivery.
-    sqlx::query("UPDATE memory_retrieval_receipts SET hook=true")
+    sqlx::query("UPDATE memory_retrieval_receipts SET hook=true,confirmed_at=now(),emitted_positions=ARRAY[1]")
         .execute(&f.pool)
         .await
         .unwrap();
@@ -63,7 +63,7 @@ async fn grade_lifecycle_distinguishes_quota_and_terminal_failure() {
         let f = fixture().await;
         import_memory(&f).await;
         recall(&f).await;
-        sqlx::query("UPDATE memory_retrieval_receipts SET hook=true")
+        sqlx::query("UPDATE memory_retrieval_receipts SET hook=true,confirmed_at=now(),emitted_positions=ARRAY[1]")
             .execute(&f.pool)
             .await
             .unwrap();
@@ -76,4 +76,33 @@ async fn grade_lifecycle_distinguishes_quota_and_terminal_failure() {
         assert_eq!(value["judged"], 0);
         assert_eq!(value["ungraded"], 1);
     }
+}
+#[tokio::test]
+async fn grade_lifecycle_separates_a_waiting_grade_from_a_recent_one() {
+    let mut f = fixture().await;
+    import_memory(&f).await;
+    recall(&f).await;
+    final_handoff(&f).await;
+    // A second session gets the same memory while that grade is pending.
+    super::session_attribution::next_session(&mut f).await;
+    let shown = recall(&f).await;
+    sqlx::query("UPDATE memory_retrieval_receipts SET hook=true,confirmed_at=now(),emitted_positions=ARRAY[1] WHERE id=$1")
+        .bind(shown["recall_id"].as_str().unwrap().parse::<Uuid>().unwrap())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    final_handoff(&f).await;
+    assert_eq!(queue_count(&f).await, 1);
+    let worker = worker(&f, UsefulnessJudge::new(0)).await;
+    assert_eq!(
+        report(&f).await["reasons"],
+        json!({"waiting_for_shared_grade":1})
+    );
+    assert_eq!(worker.dispatch_learning().await.unwrap(), 1);
+    assert_eq!(
+        report(&f).await["reasons"],
+        json!({"waiting_for_shared_grade":1})
+    );
+    assert!(worker.run_one().await.unwrap());
+    assert_eq!(report(&f).await["reasons"], json!({"graded_recently":1}));
 }

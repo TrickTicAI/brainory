@@ -45,7 +45,7 @@ impl Insight {
         } else {
             let sql = format!(
                 "WITH x AS (SELECT r.id,r.created_at,r.session_id,r.hook,r.actor_id,e.ord,e.v,{RECEIPT_PURPOSE} AS purpose \
-                 FROM memory_retrieval_receipts r CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(r.selection)='array' THEN r.selection ELSE '[]'::jsonb END) WITH ORDINALITY e(v,ord) \
+                 FROM memory_retrieval_receipts r CROSS JOIN LATERAL jsonb_array_elements(memory_output_items(r,$4)) WITH ORDINALITY e(v,ord) \
                  WHERE r.binding_id=$1 AND r.created_at<=$4 \
                  AND ($11::timestamptz IS NULL OR r.created_at>=$11) AND ($12::timestamptz IS NULL OR r.created_at<$12) \
                  AND ($9::uuid IS NULL OR r.session_id=$9) AND ($14::text IS NULL OR r.hook=($14='hook')) \

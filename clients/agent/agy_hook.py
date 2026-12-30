@@ -109,10 +109,27 @@ def pre_invocation(payload):
     if turn.get("step") == step:
         text = turn.get("text")
     else:
-        text = prompt_context({**s, "hook_event_name": "UserPromptSubmit", "prompt": prompt}, "agy")
+        # Before the lookup: the other model calls of this prompt never ask again.
+        _save(turn_path, {"step": step, "text": None})
+        asked = payload["_asked"] = {**s, "hook_event_name": "UserPromptSubmit", "prompt": prompt}
+        text = prompt_context(asked, "agy", confirms=True)
         text = redact_secret_spans(text[:MAX_TEXT])[0] if text else None
         _save(turn_path, {"step": step, "text": text})
+        payload["_answered"] = True
     return {"injectSteps": [{"ephemeralMessage": text}]} if text else None
+
+
+def settle(payload, printed):
+    """Records whether the answer to this prompt's lookup reached the agent."""
+    asked = payload.get("_asked") if isinstance(payload, dict) else None
+    if asked is None:
+        return
+    from automatic_context import settle_task
+    from host import instructions
+    answered = printed and payload.get("_answered") is True
+    settle_task(asked, answered)
+    if answered:
+        instructions.shown(asked)
 
 
 def stop(payload):
@@ -123,7 +140,7 @@ def stop(payload):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     event = argv[-1] if argv else ""
-    result = NEUTRAL.get(event, {})
+    result, payload = NEUTRAL.get(event, {}), None
     try:
         home = owner_home(argv)
         if home is not None:
@@ -133,6 +150,8 @@ def main(argv=None):
             raw = sys.stdin.buffer.read(65537)
             payload = json.loads(raw) if len(raw) <= 65536 else None
             from host.client import available
+            if isinstance(payload, dict):
+                payload.pop("_asked", None)  # Only `pre_invocation` sets it.
             if isinstance(payload, dict) and available():
                 if event == "PreInvocation":
                     result = pre_invocation(payload) or result
@@ -140,10 +159,17 @@ def main(argv=None):
                     stop(payload)
     except Exception:
         pass  # A failure leaves the prompt without memory context.
+    printed = False
     try:
         print(json.dumps(result), flush=True)
+        printed = True
     except BrokenPipeError:
         pass
+    finally:
+        try:
+            settle(payload, printed)
+        except Exception:
+            pass  # Not recorded as shown: the next prompt asks again.
     return 0
 
 

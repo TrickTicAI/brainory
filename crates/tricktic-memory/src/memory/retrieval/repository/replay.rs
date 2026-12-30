@@ -98,3 +98,57 @@ pub async fn replay_file_use(
         json!({"sessions":cases.len(),"with_history":with_history,"changed_file_sets":changed_files,"before":stats(arms[0]),"after":stats(arms[1])}),
     )
 }
+
+/// Inputs to one repository lookup, captured before repository ranking.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskedLeg {
+    scope: Scope,
+    request: Recall,
+    permitted: Vec<String>,
+    embedding: RecordedEmbedding,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum RecordedEmbedding {
+    Available { space: ModelSpace, vector: Vec<f64> },
+    Unavailable,
+}
+
+pub async fn replay_asked_leg(
+    library: &std::path::Path,
+    leg: AskedLeg,
+) -> anyhow::Result<Vec<Value>> {
+    anyhow::ensure!(!leg.request.automatic && !leg.request.standing_only);
+    anyhow::ensure!(!excludes_library(
+        &leg.scope,
+        &leg.request,
+        false,
+        Purpose::Recall
+    ));
+    let embedding = match leg.embedding {
+        RecordedEmbedding::Available { space, vector } => {
+            anyhow::ensure!(vector.len() == space.dimensions && !vector.is_empty());
+            anyhow::ensure!(vector.iter().all(|x| x.is_finite()));
+            if space.normalization == "l2.v1" {
+                let norm_squared: f64 = vector.iter().map(|x| x * x).sum();
+                anyhow::ensure!((norm_squared - 1.0).abs() < 1e-5);
+            }
+            Some(provider::Embedding { space, vector })
+        }
+        RecordedEmbedding::Unavailable => None,
+    };
+    // Same account check, project context, authorized repository intersection,
+    // model-space check and ranked five passages as an attached live library.
+    read_library(
+        library,
+        &leg.scope,
+        &leg.request,
+        embedding.as_ref(),
+        &leg.permitted,
+        &history::Votes::new(),
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("repository library account mismatch"))
+}

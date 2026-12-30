@@ -478,6 +478,11 @@ async fn usefulness_session_cap_counts_unique_memories_across_final_spans() {
 #[tokio::test]
 async fn automatic_negative_verdicts_feed_quality_then_archive_with_retained_evidence() {
     let mut f = fixture().await;
+    // Five sessions on one day: this test is about the five-miss rule itself.
+    sqlx::query("UPDATE memory_usefulness_grading SET regrade_after=interval '0'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
     let record = import_memory(&f).await;
     let fake = UsefulnessJudge::new(2);
     let worker = worker(&f, fake.clone()).await;

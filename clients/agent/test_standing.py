@@ -94,16 +94,16 @@ class ProjectRulebookTests(unittest.TestCase):
         project["result"]["structuredContent"]["recall"]["causal_ab_holdout"] = True
         self.assertNotIn("https://", render(both, "Task", "task_start"))
 
-    def test_passages_replace_the_lowest_theme_rows_even_with_the_project_book_off(self):
+    def test_passages_keep_all_fitting_rules_with_project_book_off(self):
         project = reply("unchanged")
         recall = project["result"]["structuredContent"]["recall"]
         recall["task_repo_passages"] = [{"score": 1, "line": "- [repo] Setup — link — source."}]
         recall["rules_brief"] = {"version": RULES_VERSION, "state": "delivered",
                                 "text": "Owner rules\n" + "\n".join(f"- Rule {n}" for n in range(7))}
         result = render(project, "Task", "task_start")
-        self.assertIn("4 more owner rules", result)
+        self.assertNotIn("more owner rules", result)
         self.assertIn("Rule 2", result)
-        self.assertNotIn("Rule 3", result)
+        self.assertIn("Rule 6", result)
         self.assertIn("task row", result)
         recall["items"] = [{"id": "mem_old", "title": "Older qualified row"}]
         mixed = render(project, "Task", "task_start")

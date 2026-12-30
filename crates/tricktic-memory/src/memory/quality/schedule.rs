@@ -47,29 +47,16 @@ impl Quality {
             .await?;
         let now = OffsetDateTime::now_utc();
         let day = now.date();
-        Self::persist_operational_alarms(&mut a, now).await?;
         sqlx::query("INSERT INTO memory_quality_runs(id,binding_id,kind,day,state,report) VALUES($1,$2,'live_v1',$3,$4,$5) ON CONFLICT(binding_id,kind,day) DO UPDATE SET state=excluded.state,report=excluded.report")
    .bind(Uuid::new_v4()).bind(s.binding_id).bind(day).bind(report["status"].as_str().unwrap_or("unavailable")).bind(&report).execute(&mut *a.tx).await?;
-        let reason = if report["cases"].as_u64().unwrap_or(0) == 0 {
-            Some("retrieval_no_data")
-        } else if report["status"] == "partial" {
-            Some("retrieval_partial")
-        } else if report["status"] == "insufficient_cases" {
-            Some("retrieval_insufficient_cases")
-        } else if report["p_at_1"].as_f64().unwrap_or(0.0) < 0.5 {
-            Some("retrieval_low_precision")
-        } else {
-            None
-        };
-        for code in [
-            "retrieval_no_data",
-            "retrieval_partial",
-            "retrieval_insufficient_cases",
-            "retrieval_low_precision",
-        ] {
-            sqlx::query("INSERT INTO memory_quality_alarms(binding_id,code,active) VALUES($1,$2,$3) ON CONFLICT(binding_id,code) DO UPDATE SET active=excluded.active,first_seen=CASE WHEN NOT memory_quality_alarms.active AND excluded.active THEN clock_timestamp() ELSE memory_quality_alarms.first_seen END,changed_at=CASE WHEN memory_quality_alarms.active<>excluded.active THEN clock_timestamp() ELSE memory_quality_alarms.changed_at END")
-    .bind(s.binding_id).bind(code).bind(reason==Some(code)).execute(&mut *a.tx).await?;
-        }
+        a.commit().await?;
+        self.refresh_alarms(s, f, now).await?;
+        let mut a = self
+            .retrieval
+            .store
+            .access(s, f, "memory.manage_content", true)
+            .await?;
+        let reason = replay_alarm(&report);
         sqlx::query("INSERT INTO memory_quality_runs(id,binding_id,kind,day,state,report) VALUES($1,$2,'pulse',$3,'completed',$4) ON CONFLICT(binding_id,kind,day) DO UPDATE SET state=excluded.state,report=excluded.report")
    .bind(Uuid::new_v4()).bind(s.binding_id).bind(day).bind(json!({"reason":reason,"review_routing":backlog})).execute(&mut *a.tx).await?;
         let daily = !scheduled || sqlx::query_scalar::<_, bool>(
@@ -118,6 +105,17 @@ impl Quality {
     .bind(binding).bind(if result.is_ok(){"completed"}else{"blocked_policy_or_unavailable"}).bind(generation).execute(pool).await?;
         }
         Ok(count + causal_count)
+    }
+}
+
+pub(super) fn replay_alarm(report: &Value) -> Option<&'static str> {
+    if report["status"] == "partial" {
+        Some("retrieval_partial")
+    } else if report["status"] == "completed" && report["p_at_1"].as_f64().is_some_and(|p| p < 0.5)
+    {
+        Some("retrieval_low_precision")
+    } else {
+        None
     }
 }
 

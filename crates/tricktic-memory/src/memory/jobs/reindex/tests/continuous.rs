@@ -87,13 +87,18 @@ async fn continuous_does_not_switch_models_or_retry_uncertain_calls() {
     f.fake.behavior.store(2, Ordering::SeqCst);
     f.drain().await;
     let calls = f.fake.calls.load(Ordering::SeqCst);
+    // A lost worker lease can mask the underlying uncertain receipt.
+    sqlx::query("UPDATE memory_jobs SET reason='retry_exhausted' WHERE reason='outcome_unknown'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
     // Rebuilding the derived scheduler cache must retain unknown effect holds.
     sqlx::query("DELETE FROM memory_embedding_pending")
         .execute(&f.pool)
         .await
         .unwrap();
     for _ in 0..3 {
-        sqlx::query("UPDATE memory_embedding_pending SET available_at=now()")
+        sqlx::query("UPDATE memory_embedding_pending SET available_at=now(),last_failure_at=now()-interval '1 hour'")
             .execute(&f.pool)
             .await
             .unwrap();
@@ -391,4 +396,287 @@ async fn save_priority_deferral_recovers_promptly_and_keeps_diagnostics() {
     let recovered: (String, Option<String>, String, bool) = sqlx::query_as("SELECT state,reason,last_failure_reason,last_failure_at IS NOT NULL FROM memory_embedding_pending WHERE item_id=$1")
         .bind(item).fetch_one(&f.pool).await.unwrap();
     assert_eq!(recovered, ("indexed".into(), None, "capacity".into(), true));
+}
+
+async fn pending_state(f: &Fixture) -> (String, i64) {
+    sqlx::query_as("SELECT state,failure_count FROM memory_embedding_pending")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn continuous_retries_definite_provider_failures_after_backoff() {
+    // EX-270: 154 live memories stayed `failed` for up to 50 days after a
+    // provider outage because a failed run was never retried.
+    let f = Fixture::new(1).await;
+    query::serving(&f).await;
+    edit(&f, "A memory saved while the embedding provider was down.").await;
+    f.fake.behavior.store(8, Ordering::SeqCst);
+    f.service.advance_continuous().await.unwrap();
+    f.drain().await;
+    assert_eq!(count(&f).await, 0);
+    sqlx::query("UPDATE memory_embedding_pending SET available_at=now()")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.service.advance_continuous().await.unwrap();
+    assert_eq!(pending_state(&f).await, ("failed".into(), 1));
+    // The provider recovers, but the backoff has not elapsed: no new call.
+    f.fake.behavior.store(0, Ordering::SeqCst);
+    let calls = f.fake.calls.load(Ordering::SeqCst);
+    sqlx::query("UPDATE memory_embedding_pending SET available_at=now()")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.service.advance_continuous().await.unwrap();
+    f.drain().await;
+    assert_eq!(f.fake.calls.load(Ordering::SeqCst), calls);
+    assert_eq!(pending_state(&f).await, ("failed".into(), 1));
+    // A recheck does not restart the failure clock; the item is next due
+    // when its backoff (at most 30 minutes) ends.
+    let due_in: i64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM available_at-last_failure_at)::bigint FROM memory_embedding_pending",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(due_in, 60);
+    // Once exactly the first minute elapses the item gets a fresh run.
+    sqlx::query("UPDATE memory_embedding_pending SET available_at=now(),last_failure_at=now()-interval '1 minute'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.service.advance_continuous().await.unwrap();
+    f.drain().await;
+    assert_eq!(count(&f).await, 1);
+    assert_eq!(f.fake.calls.load(Ordering::SeqCst), calls + 1);
+    let retired: (String, Option<String>) = sqlx::query_as(
+        "SELECT state,reason FROM memory_embedding_reindexes WHERE continuous ORDER BY created_at LIMIT 1",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(retired, ("failed".into(), Some("retried".into())));
+    sqlx::query("UPDATE memory_embedding_pending SET available_at=now()")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.service.advance_continuous().await.unwrap();
+    assert_eq!(pending_state(&f).await.0, "indexed");
+}
+
+#[tokio::test]
+async fn continuous_backoff_grows_and_stays_within_half_an_hour() {
+    let f = Fixture::new(1).await;
+    query::serving(&f).await;
+    edit(&f, "A memory whose provider keeps failing.").await;
+    f.fake.behavior.store(8, Ordering::SeqCst);
+    let initial_calls = f.fake.calls.load(Ordering::SeqCst);
+    for round in 0..7 {
+        if round == 0 {
+            f.service.advance_continuous().await.unwrap();
+        } else {
+            // Backoff elapsed: the retry admits a fresh run that fails again.
+            sqlx::query("UPDATE memory_embedding_pending SET available_at=now(),last_failure_at=now()-interval '1 hour'")
+                .execute(&f.pool).await.unwrap();
+            f.service.advance_continuous().await.unwrap();
+        }
+        f.drain().await;
+        sqlx::query("UPDATE memory_embedding_pending SET available_at=now()")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        f.service.advance_continuous().await.unwrap();
+        let (state, failures) = pending_state(&f).await;
+        assert_eq!((state.as_str(), failures), ("failed", round + 1));
+        if round < 6 {
+            let wait: i64 = sqlx::query_scalar(
+                "SELECT extract(epoch FROM available_at-last_failure_at)::bigint FROM memory_embedding_pending",
+            )
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            assert_eq!(wait, [60, 120, 240, 480, 960, 1800][round as usize]);
+        }
+    }
+    // Even a rebuilt cache and a recovered provider cannot spend beyond
+    // the six retries for this source. Diagnostics survive as a failed row.
+    f.fake.behavior.store(0, Ordering::SeqCst);
+    sqlx::query("DELETE FROM memory_embedding_pending")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        sqlx::query("UPDATE memory_embedding_pending SET available_at=now(),last_failure_at=now()-interval '1 hour'")
+            .execute(&f.pool).await.unwrap();
+        f.service.advance_continuous().await.unwrap();
+        f.drain().await;
+    }
+    let reason: String = sqlx::query_scalar("SELECT reason FROM memory_embedding_pending")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(reason, "retry_limit");
+    assert_eq!(f.fake.calls.load(Ordering::SeqCst), initial_calls + 7);
+    assert_eq!(count(&f).await, 0);
+}
+
+#[tokio::test]
+async fn memories_without_a_vector_come_before_rechecks_of_indexed_ones() {
+    let f = Fixture::new(1).await;
+    query::serving(&f).await;
+    // More overdue rechecks than one tick reads, all older than the new memory.
+    for n in 0..40 {
+        sqlx::query("INSERT INTO memory_embedding_pending(binding_id,item_id,item_revision,state,available_at) VALUES($1,$2,1,'indexed',now()-interval '3 hours')")
+            .bind(f.scope.binding_id)
+            .bind(format!("recheck-{n}"))
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    }
+    edit(&f, "A new memory that must not wait behind rechecks.").await;
+    f.service.advance_continuous().await.unwrap();
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM memory_embedding_pending WHERE item_id NOT LIKE 'recheck-%' AND state<>'indexed'",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "queued");
+    f.drain().await;
+    assert_eq!(count(&f).await, 1);
+}
+
+#[tokio::test]
+async fn sustained_intake_leaves_room_for_an_indexed_recheck() {
+    let f = Fixture::new(1).await;
+    query::serving(&f).await;
+    sqlx::query("UPDATE memory_embedding_pending SET state='indexed',available_at=now()")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO memory_embedding_pending(binding_id,item_id,item_revision,available_at) SELECT $1,'new-'||n,1,now()-interval '1 day' FROM generate_series(1,40) n")
+        .bind(f.scope.binding_id).execute(&f.pool).await.unwrap();
+    f.service.advance_continuous().await.unwrap();
+    let due: i64 = sqlx::query_scalar("SELECT count(*) FROM memory_embedding_pending WHERE state='indexed' AND available_at<=now()")
+        .fetch_one(&f.pool).await.unwrap();
+    assert_eq!(due, 0);
+}
+
+#[tokio::test]
+async fn health_sweep_excludes_over_limit_sources_instead_of_retrying_capacity() {
+    let f = Fixture::new(1).await;
+    query::serving(&f).await;
+    let item = edit(&f, "Memory with more sources than one index job can admit.").await;
+    sqlx::query(
+        "INSERT INTO memory_item_sources(tenant_id,item_id,id,incarnation_id)
+        SELECT $1,$2,'extra-'||n,gen_random_uuid() FROM generate_series(1,117) n",
+    )
+    .bind(f.scope.tenant_id)
+    .bind(&item)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE memory_embedding_pending SET first_pending_at=now()-interval '2 days',reason='capacity' WHERE item_id=$1")
+        .bind(&item).execute(&f.pool).await.unwrap();
+    let before = f.ok("GET", "/status", 0, Value::Null).await;
+    assert_eq!(
+        before["continuous_indexing"]["states"][0]["over_one_day"],
+        1
+    );
+    f.service.advance_continuous().await.unwrap();
+    let after = f.ok("GET", "/status", 0, Value::Null).await;
+    let row = &after["continuous_indexing"]["states"][0];
+    assert_eq!(row["state"], "excluded");
+    assert_eq!(row["reason"], "source_limit");
+    assert_eq!(row["count"], 1);
+    assert_eq!(row["over_one_day"], 0);
+}
+
+#[tokio::test]
+async fn continuous_quota_refusal_waits_for_recovery_then_indexes_once() {
+    let f = Fixture::new(1).await;
+    let (reference, space) = query::serving(&f).await;
+    edit(&f, "Print the short label for a draft.").await;
+    f.fake.behavior.store(1, Ordering::SeqCst);
+    f.service.advance_continuous().await.unwrap();
+    f.drain().await;
+    let calls = f.fake.calls.load(Ordering::SeqCst);
+    f.fake.behavior.store(0, Ordering::SeqCst);
+    let wake = || async {
+        sqlx::query("UPDATE memory_embedding_pending SET available_at=now(),last_failure_at=now()-interval '1 hour'")
+            .execute(&f.pool).await.unwrap();
+        f.service.advance_continuous().await.unwrap();
+        f.drain().await;
+    };
+    // A success before the refusal proves nothing. No hourly probes.
+    wake().await;
+    wake().await;
+    let reason: String = sqlx::query_scalar("SELECT reason FROM memory_embedding_pending")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(reason, "quota");
+    assert_eq!(f.fake.calls.load(Ordering::SeqCst), calls);
+    assert_eq!(pending_state(&f).await, ("failed".into(), 1));
+    // Older failures have the same durable evidence even after cache loss.
+    sqlx::query("DELETE FROM memory_embedding_pending")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.providers
+        .query_embedding(&reference, &space, "synthetic recovery")
+        .await
+        .unwrap();
+    wake().await;
+    assert_eq!(f.fake.calls.load(Ordering::SeqCst), calls + 1);
+    wake().await;
+    wake().await;
+    assert_eq!(f.fake.calls.load(Ordering::SeqCst), calls + 2);
+    assert_eq!(count(&f).await, 1);
+    assert_eq!(pending_state(&f).await.0, "indexed");
+}
+
+#[tokio::test]
+async fn continuous_quota_refusal_cannot_override_a_missing_or_successful_effect() {
+    let f = Fixture::new(1).await;
+    let (reference, space) = query::serving(&f).await;
+    edit(&f, "Apply the saved layout to the next chart.").await;
+    f.fake.behavior.store(1, Ordering::SeqCst);
+    f.service.advance_continuous().await.unwrap();
+    f.drain().await;
+    f.fake.behavior.store(0, Ordering::SeqCst);
+    f.providers
+        .query_embedding(&reference, &space, "other successful call")
+        .await
+        .unwrap();
+    let calls = f.fake.calls.load(Ordering::SeqCst);
+    let job: Uuid = sqlx::query_scalar("SELECT w.job_id FROM memory_embedding_pending p JOIN memory_embedding_work w ON w.reindex_id=p.reindex_id")
+        .fetch_one(&f.pool).await.unwrap();
+    let success: Uuid = sqlx::query_scalar(
+        "SELECT id FROM memory_provider_usage WHERE purpose='recall' AND state='succeeded'",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO memory_job_effects(job_id,checkpoint,effect_id,state) VALUES($1,99,gen_random_uuid(),'dispatching')")
+        .bind(job).execute(&f.pool).await.unwrap();
+    for acknowledged in [false, true] {
+        if acknowledged {
+            sqlx::query("UPDATE memory_job_effects SET effect_id=$2,state='acknowledged' WHERE job_id=$1 AND checkpoint=99")
+                .bind(job).bind(success).execute(&f.pool).await.unwrap();
+        }
+        sqlx::query("UPDATE memory_embedding_pending SET state='failed',available_at=now(),last_failure_at=now()-interval '1 hour'")
+            .execute(&f.pool).await.unwrap();
+        f.service.advance_continuous().await.unwrap();
+        f.drain().await;
+        let reason: String = sqlx::query_scalar("SELECT reason FROM memory_embedding_pending")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(reason, "outcome_unknown");
+        assert_eq!(f.fake.calls.load(Ordering::SeqCst), calls);
+        assert_eq!(count(&f).await, 0);
+    }
 }

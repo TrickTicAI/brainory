@@ -318,6 +318,12 @@ pub fn aggregate(projects: &[Value]) -> Value {
                 }
             }
         }
+        if projects
+            .iter()
+            .all(|p| p["judge_queue"]["enabled"].is_boolean())
+        {
+            queue["enabled"] = json!(projects.iter().any(|p| p["judge_queue"]["enabled"] == true));
+        }
         queue["background"] = json!({"stalled":projects.iter().any(|p|p["judge_queue"]["background"]["stalled"]==true),"waiting":projects.iter().filter_map(|p|p["judge_queue"]["background"]["waiting"].as_u64()).sum::<u64>(),"paused_accounts":paused});
         queue["oldest_age_seconds"] = json!(projects
             .iter()
@@ -335,7 +341,11 @@ pub fn aggregate(projects: &[Value]) -> Value {
 }
 
 fn present_queue(value: &mut Value, queue: Value) {
-    if let Some(age) = queue["oldest_age_seconds"].as_f64() {
+    if queue["enabled"] == false {
+        value["reasons"].as_array_mut().unwrap().push(json!(
+            "Automatic usefulness checks are off. Explicit ratings remain available."
+        ));
+    } else if let Some(age) = queue["oldest_age_seconds"].as_f64() {
         let waiting =
             queue["pending"].as_u64().unwrap_or(0) + queue["submitted"].as_u64().unwrap_or(0);
         // Existing v1 clients display reasons without a coordinated upgrade.
@@ -398,7 +408,7 @@ impl Quality {
             .store
             .access(s, f, "memory.inspect", false)
             .await?;
-        let inputs = Self::inputs(&mut a, now).await?;
+        let inputs = Self::inputs(&mut a.tx, a.scope.binding_id, now).await?;
         let rows = report_rows(&mut a, now.date()).await?;
         let mut value = present(&scorecard::scores(&inputs), &inputs, &rows, now.date());
         let queue = Self::judge_queue(&mut a).await?;

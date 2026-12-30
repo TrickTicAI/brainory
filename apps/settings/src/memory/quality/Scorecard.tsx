@@ -94,6 +94,8 @@ export function Evidence({ section: s, heading: H }: { section: ScorecardSection
     <div className="ui-score-block memory-score-evidence">
       <p className="ui-muted ui-small">These are descriptive judgments of checked items. Missing outcomes may be selective; repeated items and sessions are correlated. No population confidence interval or proof of benefit is available from these counts.</p>
       <H>Is it helping</H>
+      {q && (q.unknown_receipts == null ? <p>Final output is unknown for legacy delivery counts.</p> :
+        q.unknown_receipts > 0 && <p>Delivery is unknown for {q.unknown_receipts} automatic lookup results.</p>)}
       {h && (
         <p>
           Last {h.window_days} days: {h.judged} recalled {h.judged === 1 ? 'memory' : 'memories'} judged with a clear
@@ -105,7 +107,7 @@ export function Evidence({ section: s, heading: H }: { section: ScorecardSection
       )}
       {q &&
         (q.injected === 0 ? (
-          <p>No memory was shown automatically in the last {q.window_days} days.</p>
+          <p>No automatic item output was confirmed in the last {q.window_days} days.</p>
         ) : (
           <p>
             Automatic memory, last {q.window_days} days: {q.injected} shown. Checked with a clear verdict: {q.decided} (
@@ -182,10 +184,10 @@ export function ScorecardBody({
           <div><dt>Eligible hook lookups</dt><dd>{s.automatic_health.lookups === null ? 'Not available' : s.automatic_health.lookups}</dd></div>
           <div><dt>Task boundaries</dt><dd>{s.automatic_health.boundary_events ?? 'Not available'}</dd></div>
           <div><dt>Task identity/state errors (lookups)</dt><dd>{s.automatic_health.boundary_state_failures ?? 'Not available'}</dd></div>
-          <div><dt>Injections outside task boundaries (lookups)</dt><dd>{s.automatic_health.out_of_boundary_injections ?? 'Not available'}</dd></div>
+          <div><dt>Selections outside task boundaries (lookups)</dt><dd>{s.automatic_health.out_of_boundary_injections ?? 'Not available'}</dd></div>
           <div><dt>Legacy boundary selection rate</dt><dd>{s.automatic_health.boundary_injection_rate == null ? 'Not available' : `${one(s.automatic_health.boundary_injection_rate * 100)}%`}</dd></div>
           <div><dt>Task prompts</dt><dd>{s.automatic_health.task_prompts ?? 'Not available'}</dd></div>
-          <div><dt>Task prompt injection rate</dt><dd>{s.automatic_health.task_injection_rate == null ? 'Not available' : `${one(s.automatic_health.task_injection_rate * 100)}%`}</dd></div>
+          <div><dt>Legacy task prompt selection rate</dt><dd>{s.automatic_health.task_injection_rate == null ? 'Not available' : `${one(s.automatic_health.task_injection_rate * 100)}%`}</dd></div>
           <div><dt>Unclassified lookups</dt><dd>{s.automatic_health.unclassified_receipts ?? 'Not available'}</dd></div>
           <div><dt>Skipped hook lookups</dt><dd>{s.automatic_health.skipped ?? 'Not available'}</dd></div>
           <div><dt>Receipt selection rate</dt><dd>{s.automatic_health.injection_rate === null ? 'Not available' : `${one(s.automatic_health.injection_rate * 100)}%`}</dd></div>
@@ -197,12 +199,13 @@ export function ScorecardBody({
         <p>Returning nothing is normal when no memory helps the prompt.</p>
         <dl>
           {([
-            ['lookups', 'Lookups', false], ['injection_rate', 'Returned memory', true], ['empty_share', 'Returned nothing', true],
-            ['average_items', 'Average items', false], ['average_bytes', 'Average bytes', false], ['byte_coverage', 'Measured bytes share', true],
+            ['lookups', 'Lookups', false], ['confirmed', 'Confirmed output', false], ['unknown', 'Unknown output', false],
+            ['injection_rate', 'Nonempty share of confirmed results', true], ['empty_share', 'Empty share of confirmed results', true],
+            ['average_items', 'Average shown per confirmed result', false], ['average_bytes', 'Average bytes before formatting', false], ['byte_coverage', 'Measured bytes share', true],
             ['global_share', 'Global share', true],
           ] as const).map(([key, label, percent]) => {
             const value = s.automatic_injection![key]
-            return <div key={key}><dt>{label}</dt><dd>{value === null ? 'Not available' : percent ? `${one(value * 100)}%` : one(value)}</dd></div>
+            return <div key={key}><dt>{label}</dt><dd>{value == null ? 'Not available' : percent ? `${one(value * 100)}%` : one(value)}</dd></div>
           })}
         </dl>
       </div>}

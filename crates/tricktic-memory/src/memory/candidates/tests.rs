@@ -15,7 +15,9 @@ async fn fixture() -> Fixture {
     f
 }
 async fn empty_fixture() -> Fixture {
-    let pool = crate::db::test_support::test_pool().await.unwrap();
+    empty_fixture_on(crate::db::test_support::test_pool().await.unwrap()).await
+}
+async fn empty_fixture_on(pool: crate::db::PgPool) -> Fixture {
     let user: Uuid = sqlx::query_scalar(
         "INSERT INTO users(display_name) VALUES('synthetic item store') RETURNING id",
     )
@@ -150,6 +152,7 @@ mod reviews;
 mod agents;
 
 mod dispatch;
+mod duplicates;
 
 mod write_rejections;
 

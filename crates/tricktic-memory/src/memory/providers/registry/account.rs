@@ -98,8 +98,18 @@ impl Providers {
         tenant: Uuid,
         m: &Model,
     ) -> Result<bool> {
+        Ok(self.account_key(tx, tenant, m).await?.is_some())
+    }
+    /// Which stored key the model's calls use: its row and revision, never the
+    /// key. `None` means there is no usable key; a model without one is nil.
+    pub(in crate::memory::providers) async fn account_key(
+        &self,
+        tx: &mut Transaction<'static, Postgres>,
+        tenant: Uuid,
+        m: &Model,
+    ) -> Result<Option<(Uuid, i64)>> {
         let Some(provider) = self.account_provider(m) else {
-            return Ok(true);
+            return Ok(Some((Uuid::nil(), 0)));
         };
         // A renewing login is rewritten in place during calls; its row is
         // checked but not held, so a long call never blocks the renewal.
@@ -107,16 +117,15 @@ impl Providers {
             .adapters
             .get(&m.provider)
             .is_some_and(|a| a.renews_credential(m));
-        let live: Option<Uuid> = sqlx::query_scalar(if renews {
-            "SELECT id FROM memory_provider_account_credentials WHERE tenant_id=$1 AND provider=$2 AND NOT revoked"
+        Ok(sqlx::query_as(if renews {
+            "SELECT id,revision FROM memory_provider_account_credentials WHERE tenant_id=$1 AND provider=$2 AND NOT revoked"
         } else {
-            "SELECT id FROM memory_provider_account_credentials WHERE tenant_id=$1 AND provider=$2 AND NOT revoked FOR SHARE"
+            "SELECT id,revision FROM memory_provider_account_credentials WHERE tenant_id=$1 AND provider=$2 AND NOT revoked FOR SHARE"
         })
         .bind(tenant)
         .bind(provider)
         .fetch_optional(&mut **tx)
-        .await?;
-        Ok(live.is_some())
+        .await?)
     }
     pub(super) async fn account_credentials(&self, a: &mut Access) -> Result<Value> {
         // A build that does not offer Claude subscription does not show it.
@@ -360,6 +369,7 @@ impl Providers {
             false,
             &input,
             Some(material),
+            None,
         )
         .await
         .map(|_| ())

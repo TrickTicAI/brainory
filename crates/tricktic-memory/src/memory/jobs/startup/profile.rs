@@ -97,6 +97,17 @@ fn install_adapters(
     adapters: &mut BTreeMap<String, Arc<dyn Adapter>>,
     book: &catalog::Book,
 ) -> Result<()> {
+    install_search(adapters, book)?;
+    adapters.insert(
+        generation::LIVE_PROVIDER.into(),
+        Arc::new(generation::OpenRouterLive::new(book.clone())),
+    );
+    Ok(())
+}
+fn install_search(
+    adapters: &mut BTreeMap<String, Arc<dyn Adapter>>,
+    book: &catalog::Book,
+) -> Result<()> {
     let search =
         models::shipped(Surface::Embedding, embeddings::OPENROUTER_VOYAGE).ok_or(Error::Invalid)?;
     let mut embedding = embeddings::ApiEmbedding::openrouter_voyage(None);
@@ -108,11 +119,24 @@ fn install_adapters(
         rerank::OPENROUTER_PROVIDER.into(),
         Arc::new(rerank::RerankAdapter::openrouter_voyage(None)),
     );
-    adapters.insert(
-        generation::LIVE_PROVIDER.into(),
-        Arc::new(generation::OpenRouterLive::new(book.clone())),
-    );
     Ok(())
+}
+/// EX-274: the release's Search and Ranking adapters alone, opened with the
+/// profile's custody, for indexing a disposable restored copy. No Writer,
+/// Judge, subscription CLI, vendor or managed tool is installed, so nothing
+/// built from these providers can call a generation model.
+pub fn search_only_providers(context: RuntimeAuthority, path: &Path) -> Result<Providers> {
+    if !context.enabled() {
+        return Err(Error::Unavailable);
+    }
+    let profile = read_profile(path)?;
+    let custody = Arc::new(Custody::load(&profile.custody_key).map_err(|_| Error::Unavailable)?);
+    let book = price_book(BTreeMap::new());
+    let mut adapters: BTreeMap<String, Arc<dyn Adapter>> = BTreeMap::new();
+    install_search(&mut adapters, &book)?;
+    Ok(Providers::with_context(context, custody, adapters)
+        .with_catalog(book)
+        .with_shipped_search())
 }
 /// The OpenAI, Gemini, Grok and Anthropic model lists every service reads:
 /// what a connected key lists is what that account is offered (ADR 0004).
@@ -523,6 +547,15 @@ mod tests {
         // Search still send, and neither has a cost to estimate.
         assert!(rerank.sends(&m, &rerank.synthetic_probe(&m)));
         assert_eq!(rerank.estimate(&m, &rerank.synthetic_probe(&m)), None);
+        // EX-310: the cheaper model is installed beside it, after it.
+        let lite = memory_protocol::memory::providers::Model {
+            model: rerank::OPENROUTER_LITE_MODEL.into(),
+            model_revision: rerank::OPENROUTER_LITE_REVISION.into(),
+            ..m.clone()
+        };
+        assert_eq!(rerank.catalog()[1].model, lite.model);
+        assert!(rerank.sends(&lite, &rerank.synthetic_probe(&lite)));
+        assert_eq!(rerank.estimate(&lite, &rerank.synthetic_probe(&lite)), None);
         let search = embedding.catalog().remove(0);
         let mut s = memory_protocol::memory::providers::Model {
             provider: embeddings::OPENROUTER_VOYAGE.into(),

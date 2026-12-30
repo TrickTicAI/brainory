@@ -146,7 +146,10 @@ async fn setup_auth_quota_unavailable_recovery_keeps_draft() {
 async fn setup_short_deadline_keeps_unknown_cost_and_does_not_apply_draft() {
     let f = Fixture::new().await;
     let mut p = policy();
-    p.limits.timeout_ms = 200;
+    // The call never answers, so only the deadline ends it. The owner's limit
+    // is just below the four seconds a setup call gets at most: it must win,
+    // and it still leaves a busy host time to send the call first.
+    p.limits.timeout_ms = 3_900;
     for scope in ["tenant", "project"] {
         f.ok(
             "PUT",
@@ -157,13 +160,20 @@ async fn setup_short_deadline_keeps_unknown_cost_and_does_not_apply_draft() {
         .await;
     }
     let revision = f.draft(f.assignment()).await;
-    f.fake.behavior.store(3, Ordering::SeqCst);
+    f.fake.behavior.store(9, Ordering::SeqCst);
     let result = f.test(revision).await;
     assert_eq!(result["state"], "timeout");
     assert_eq!(result["verified"], false);
     assert_eq!(f.fake.calls.load(Ordering::SeqCst), 1);
     let usage = f.ok("GET", "/settings/memory-usage", 0, Value::Null).await;
     assert_eq!(usage["items"][0]["cost"]["source"], "unknown");
+    let failure: Value =
+        sqlx::query_scalar("SELECT failure FROM memory_provider_usage WHERE binding_id=$1")
+            .bind(f.scope.binding_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(failure, json!({"class":"timeout","limit_ms":3_900}));
     let settings = f
         .ok("GET", "/settings/model-surfaces", 0, Value::Null)
         .await;

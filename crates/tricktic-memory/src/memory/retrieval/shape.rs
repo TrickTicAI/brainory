@@ -61,6 +61,7 @@ impl Retrieval {
             remaining = remaining.saturating_sub(brief.bytes.min(remaining / 2));
         }
         let mut items = Vec::new();
+        let mut compact = std::collections::HashMap::new();
         let mut excerpt_ids = Vec::new();
         let mut deliberate_scores = std::collections::HashMap::new();
         let mut omissions = Vec::new();
@@ -73,7 +74,12 @@ impl Retrieval {
             .filter(|s| !s.candidate)
             .map(|s| s.id.as_str())
             .collect::<Vec<_>>();
-        let batch = super::hydration::Batch::load(&mut a, &ids).await?;
+        let omitted = result
+            .omitted
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>();
+        let batch = super::hydration::Batch::with_omitted(&mut a, &ids, &omitted).await?;
         for s in &result.selected {
             if standing.as_ref().is_some_and(|b| b.exclude.contains(&s.id)) {
                 continue;
@@ -110,7 +116,7 @@ impl Retrieval {
                     .or(q.as_of.as_deref())
                     .map(timestamp)
                     .transpose()?
-                    .unwrap_or_else(OffsetDateTime::now_utc);
+                    .unwrap_or_else(timing::now);
                 if !domain::policy::recallable(&record, &selection(q, &a.scope), at) {
                     return Err(Error::Conflict);
                 }
@@ -168,6 +174,14 @@ impl Retrieval {
                 {
                     excerpt_ids.push(s.id.as_str());
                 }
+                if !s.candidate {
+                    if let Some(line) = item["injection_text"]
+                        .as_str()
+                        .and_then(|line| text::compact_correction(&version.record, line))
+                    {
+                        compact.insert(s.id.as_str(), line);
+                    }
+                }
                 if result
                     .automatic_gate
                     .as_ref()
@@ -214,14 +228,23 @@ impl Retrieval {
         // Attached per item before, it spent an asked lookup's budget on the
         // first items' graphs, and a later item, often the one the reranker
         // scored best, came back cut (27 November 2026 copy).
+        let mut graphs = std::collections::HashMap::new();
+        if remaining > 0 && !graph_ids.is_empty() {
+            timing::checkpoint(timing::Stage::DeliveryGraph).await;
+            let ids: Vec<&str> = graph_ids.iter().map(|(_, id)| id.as_str()).collect();
+            graphs = crate::memory::graph::recall_contexts(
+                &mut a,
+                &ids,
+                q.workspace_id,
+                q.observation_id,
+            )
+            .await?;
+        }
         for (index, id) in graph_ids {
             if remaining == 0 {
                 break;
             }
-            timing::checkpoint(timing::Stage::DeliveryGraph).await;
-            let graph =
-                crate::memory::graph::recall_context(&mut a, &id, q.workspace_id, q.observation_id)
-                    .await?;
+            let graph = graphs.get(&id).cloned().ok_or(Error::NotFound)?;
             if graph_fits(&graph, &mut remaining)? {
                 items[index]["graph"] = graph;
             }
@@ -234,7 +257,7 @@ impl Retrieval {
         }
         timing::checkpoint(timing::Stage::DeliveryOmissions).await;
         for s in &result.omitted {
-            let row = a.stored(&s.id).await?;
+            let row = batch.stored(&s.id)?;
             let r: Record = serde_json::from_value(row.payload)?;
             a.authorize_record(&r)?;
             if let Applicability::BusinessContext { scope } = &r.applicability {
@@ -290,6 +313,13 @@ impl Retrieval {
                 }
             });
         }
+        // Budget the original lines. A shorter early line must not admit
+        // a previously skipped item at the expense of a later selection.
+        for item in items.iter_mut().filter(|i| i.get("standing").is_none()) {
+            if let Some(line) = item["id"].as_str().and_then(|id| compact.remove(id)) {
+                item["injection_text"] = Value::String(line);
+            }
+        }
         let ids: Vec<_> = items
             .iter()
             .filter(|i| i["record_kind"] == "item")
@@ -310,7 +340,13 @@ impl Retrieval {
             + standing.as_ref().map_or(0, |b| b.bytes);
         let refs: Vec<_> = items
             .iter()
-            .map(|i| json!({"id":i["id"],"revision":i["revision"]}))
+            .map(|i| {
+                if hook {
+                    json!({"id":i["id"],"revision":i["revision"],"section": if i.get("standing").is_some() {"standing"} else {"task"}})
+                } else {
+                    json!({"id":i["id"],"revision":i["revision"]})
+                }
+            })
             .collect();
         timing::checkpoint(timing::Stage::DeliveryReceipt).await;
         if !matches!(purpose, Purpose::Evaluation) {
@@ -346,6 +382,9 @@ impl Retrieval {
             "standing_only":q.standing_only,
             "standing_items":items.iter().filter(|i| i.get("standing").is_some()).count(),
             "task_items":items.iter().filter(|i| i.get("standing").is_none()).count()});
+        if let Some(searched) = result.searched {
+            snapshot["searched_source_revision"] = json!(searched);
+        }
         if let Some(brief) = &standing {
             snapshot["standing_brief"] = json!({"version":brief.metadata["version"],
                 "state":brief.metadata["state"],"failure":brief.metadata["failure"],
@@ -387,26 +426,19 @@ impl Retrieval {
                 &snapshot,
             )
             .await?;
-            // Numeric delivery accounting is independent of learning consent;
-            // no query, standing text, item identity or policy snapshot is retained here.
-            sqlx::query("UPDATE memory_retrieval_receipts SET delivery_accounting=$2 WHERE id=$1")
-                .bind(receipt)
-                .bind(&snapshot["delivery_accounting"])
-                .execute(&mut *a.tx)
-                .await?;
             if let Some(report) = &result.jev {
                 sqlx::query("UPDATE memory_retrieval_receipts SET snapshot=coalesce(snapshot,'{}'::jsonb)||jsonb_build_object('jev_selector',$2::jsonb) WHERE id=$1")
                     .bind(receipt).bind(json!(report)).execute(&mut *a.tx).await?;
             }
-            if matches!(purpose, Purpose::Recall) {
-                let composition = Self::attach_event(&mut a, q, hook).await?;
-                sqlx::query("UPDATE memory_retrieval_receipts SET composition_id=$2 WHERE id=$1")
-                    .bind(receipt)
-                    .bind(composition)
-                    .execute(&mut *a.tx)
-                    .await?;
-            }
-            sqlx::query("UPDATE memory_retrieval_receipts SET rerank_timeout=$2 WHERE id=$1")
+            // A new receipt has no composition yet, so none stays none.
+            let composition = if matches!(purpose, Purpose::Recall) {
+                Self::attach_event(&mut a, q, hook).await?
+            } else {
+                None
+            };
+            // Numeric delivery accounting is independent of learning consent;
+            // no query, standing text, item identity or policy snapshot is retained here.
+            sqlx::query("UPDATE memory_retrieval_receipts SET rerank_timeout=$2,delivery_accounting=$3,composition_id=$4 WHERE id=$1")
                 .bind(receipt)
                 .bind(
                     result.degradation.as_ref().is_some_and(|v| {
@@ -419,6 +451,8 @@ impl Retrieval {
                             attempts.iter().any(|v| v["failure"]["class"] == "timeout")
                         }),
                 )
+                .bind(&snapshot["delivery_accounting"])
+                .bind(composition)
                 .execute(&mut *a.tx)
                 .await?;
             if hook {
@@ -437,17 +471,22 @@ impl Retrieval {
                     None
                 },
             );
-            let scored: Vec<_> = items.iter().filter(|i| i.get("standing").is_none()).map(|i|
+            let mut scored: Vec<_> = items.iter().filter(|i| i.get("standing").is_none()).map(|i|
             if i["record_kind"] == "item" {json!({"id":i["id"],"revision":i["revision"],"relevance_score":i["relevance_score"],"score_space":score_space,"automatic_score":i["automatic_score"],"automatic_score_space":i["automatic_score_space"]})} else {json!({"id":i["id"],"revision":i["revision"]})}).collect();
+            if hook {
+                for row in &mut scored {
+                    row["section"] = json!("task");
+                }
+            }
             sqlx::query(
             "UPDATE memory_retrieval_receipts SET selection=$2 WHERE id=$1 AND learning_allowed",
         )
         .bind(receipt)
-        .bind(json!(scored.into_iter().chain(items.iter().filter(|i| i.get("standing").is_some()).map(|i| json!({"id":i["id"],"revision":i["revision"]}))).collect::<Vec<_>>()))
+        .bind(json!(scored.into_iter().chain(items.iter().filter(|i| i.get("standing").is_some()).map(|i| json!({"id":i["id"],"revision":i["revision"],"section":"standing"}))).collect::<Vec<_>>()))
         .execute(&mut *a.tx)
         .await?;
         }
-        let body = json!({"interface":"metrix.memory.mcp.v1","recall_id":receipt,"event_id":receipt,"query":q.query,"data_policy":DATA_POLICY,
+        let mut body = json!({"interface":"metrix.memory.mcp.v1","recall_id":receipt,"event_id":receipt,"query":q.query,"data_policy":DATA_POLICY,
             "retriever":if result.semantic{"postgres_pgvector_hybrid_v1"}else{"postgres_lexical_degraded_v1"},
             "selection_backend":"owned_postgres_exact_cosine","retriever_mode":if result.semantic{"semantic"}else{"lexical_hash"},"semantic_available":result.semantic,
             "jev_selector":result.jev,"degraded":result.degradation.is_some(),"degradation":result.degradation,"reranking":result.reranking,"latency_profile":if hook{"hook_injection"}else{"interactive"},
@@ -458,6 +497,9 @@ impl Retrieval {
             "committed_source_revision":a.snapshot,
             "standing_brief":standing.as_ref().map(|b| &b.metadata),
             "omissions":omissions,"conflicts":conflicts,"purpose":purpose.label(),"retrieval_only":true});
+        if let Some(searched) = result.searched {
+            body["searched_source_revision"] = json!(searched);
+        }
         timing::checkpoint(timing::Stage::Delivery).await;
         a.commit().await?;
         Ok(body)

@@ -112,7 +112,9 @@ impl provider::Provider for WithSelector {
     }
 }
 async fn setup() -> (Fixture, Selector, Arc<Recorded>, Config, Providers) {
-    let mut f = empty_fixture().await;
+    setup_on(empty_fixture().await).await
+}
+async fn setup_on(mut f: Fixture) -> (Fixture, Selector, Arc<Recorded>, Config, Providers) {
     f.scope.capabilities.push("memory.manage_models".into());
     sqlx::query("UPDATE memory_facade_grants SET capabilities=$2 WHERE id=$1")
         .bind(f.grant)
@@ -216,7 +218,8 @@ async fn jev_actual_path_preserves_standing_instructions_and_causal_caveats() {
         .unwrap();
     assert_eq!(diagnostic["memory_item_ids"], before["memory_item_ids"]);
     assert_eq!(diagnostic["jev_selector"]["preserved_empty"], true);
-    assert_eq!(diagnostic["jev_selector"]["state"], "decided");
+    let report = &diagnostic["jev_selector"];
+    assert_eq!(report["state"], "decided", "{report}");
     config.mode = SelectorMode::Enabled;
     let rev = selector
         .configure(&f.scope, &f.fence, rev, config.clone())
@@ -435,7 +438,8 @@ async fn jev_never_sees_foreign_erased_superseded_or_injected_candidates() {
         .recall(&f.scope, &f.fence, task(), true)
         .await
         .unwrap();
-    assert_eq!(result["jev_selector"]["state"], "decided");
+    let report = &result["jev_selector"];
+    assert_eq!(report["state"], "decided", "{report}");
     for forbidden in ["foreign", "erased", "old", "injected"] {
         assert!(
             !recorded.seen.lock().unwrap().contains(&forbidden.into()),
@@ -635,3 +639,248 @@ async fn jev_unresolved_conflicts_and_oversized_evidence_are_explicitly_withheld
 mod composition;
 
 mod discovery;
+
+type Lookup = tokio::task::JoinHandle<crate::memory::store::items::Result<Value>>;
+fn lookup(f: &Fixture) -> Lookup {
+    let (retrieval, scope, fence) = (f.retrieval.clone(), f.scope.clone(), f.fence.clone());
+    tokio::spawn(async move { retrieval.recall(&scope, &fence, task(), true).await })
+}
+fn reservation_lock(f: &Fixture) -> String {
+    crate::memory::providers::registry::admission_lock(f.scope.tenant_id, true)
+}
+/// What the lookup says about the selection, and the requests sent and reserved.
+async fn outcome(f: &Fixture, recorded: &Recorded, ended: Lookup) -> (String, usize, i64) {
+    let said = match ended.await.unwrap() {
+        Ok(reply) => {
+            let report = &reply["jev_selector"];
+            let said = report["fallback"].as_str().or(report["state"].as_str());
+            said.unwrap().to_owned()
+        }
+        Err(error) => format!("{error:?}"),
+    };
+    let reserved = sqlx::query_scalar("SELECT count(*) FROM memory_jev_usage WHERE tenant_id=$1")
+        .bind(f.scope.tenant_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    (said, recorded.calls.load(Ordering::SeqCst), reserved)
+}
+async fn one_memory(f: Fixture) -> (Fixture, Arc<Recorded>) {
+    let (f, selector, recorded, config, _) = setup_on(f).await;
+    let text = "Always preserve the reason behind an owner decision.";
+    import(&f, vec![version(evidence(&f, "bounded-0", text))])
+        .await
+        .unwrap();
+    selector
+        .configure(&f.scope, &f.fence, 0, config)
+        .await
+        .unwrap();
+    (f, recorded)
+}
+
+/// EX-298: every lookup of the account waits for the reservation lock. A
+/// delivery that used the selector keeps the selector's settings share-locked
+/// until it commits, so a selector that waited for them under that lock would
+/// hold up the lookups of all other projects behind one slow delivery.
+#[tokio::test]
+async fn a_slow_delivery_holds_up_no_lookup_of_another_project_through_the_selector() {
+    let (f, recorded) = one_memory(empty_fixture().await).await;
+    // The clock stands still: no deadline can end a wait that is a mistake.
+    let _clock = timing::test_clock::pause().await;
+    let gate = Arc::new(Gate::default());
+    let hook = {
+        let gate = gate.clone();
+        Arc::new(move |stage| {
+            let gate = gate.clone();
+            Box::pin(async move {
+                if stage == timing::Stage::DeliveryReceipt {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                }
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        })
+    };
+    let (retrieval, scope, fence) = (f.retrieval.clone(), f.scope.clone(), f.fence.clone());
+    let slow: Lookup = tokio::spawn(timing::TEST_STAGE.scope(hook, async move {
+        retrieval.recall(&scope, &fence, task(), true).await
+    }));
+    gate.entered.notified().await;
+    let second = lookup(&f);
+    let mut chained = false;
+    while !chained && !second.is_finished() {
+        chained = crate::db::scratch::holder_waits(&f.pool, reservation_lock(&f)).await;
+    }
+    // What a lookup of any other project of the account does next.
+    let mut other = f.pool.begin().await.unwrap();
+    let free: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,24024))")
+            .bind(reservation_lock(&f))
+            .fetch_one(&mut *other)
+            .await
+            .unwrap();
+    assert_eq!((chained, free), (false, true), "waits behind the delivery");
+    other.rollback().await.unwrap();
+    assert!(!slow.is_finished(), "the delivery still holds the settings");
+    // The second lookup answered without the selection and reserved nothing.
+    assert_eq!(
+        outcome(&f, &recorded, second).await,
+        ("provider_unavailable".into(), 1, 1)
+    );
+    gate.release.notify_one();
+    assert_eq!(outcome(&f, &recorded, slow).await, ("decided".into(), 1, 1));
+    assert_eq!(
+        outcome(&f, &recorded, lookup(&f)).await,
+        ("decided".into(), 2, 2)
+    );
+}
+
+/// EX-298: the selector counts lookups and background calls against the hourly
+/// limits, so its count waits for a reservation that is being made.
+#[tokio::test]
+async fn jev_cannot_take_an_hourly_request_that_is_being_reserved_or_after_revocation() {
+    let mut seen = Vec::new();
+    for case in ["nothing changes", "last request reserved", "grant revoked"] {
+        let (f, recorded) = one_memory(empty_fixture().await).await;
+        sqlx::query("UPDATE memory_provider_policies SET policy=jsonb_set(policy,'{limits,requests_per_hour}','1') WHERE tenant_id=$1")
+            .bind(f.scope.tenant_id)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let mut held = f.pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *held)
+            .await
+            .unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,24024))")
+            .bind(reservation_lock(&f))
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        if case.starts_with("last") {
+            sqlx::query("INSERT INTO memory_provider_usage(id,tenant_id,binding_id,actor_id,surface,assignment_revision,assignment,state,purpose,requests_reserved,reserved_microusd,lineages,incarnations,expires_at) VALUES($1,$2,$3,$4,'memory.embedding',1,'{}','reserved','recall',1,0,'{}','{}',clock_timestamp())")
+                .bind(Uuid::new_v4()).bind(f.scope.tenant_id).bind(f.scope.binding_id).bind(f.scope.actor_id)
+                .execute(&mut *held).await.unwrap();
+        }
+        // No deadline can end the lookup before or during the wait.
+        let _clock = timing::test_clock::pause().await;
+        let recall = lookup(&f);
+        while crate::db::scratch::waiting_behind(&f.pool, pid).await == 0 {
+            assert!(!recall.is_finished(), "{case}: never came to the wait");
+        }
+        if case.starts_with("grant") {
+            sqlx::query("UPDATE memory_facade_grants SET revoked_at=clock_timestamp() WHERE id=$1")
+                .bind(f.grant)
+                .execute(&f.pool)
+                .await
+                .unwrap();
+        }
+        held.commit().await.unwrap();
+        seen.push((case, outcome(&f, &recorded, recall).await));
+        tokio::time::resume();
+    }
+    assert_eq!(
+        seen,
+        [
+            ("nothing changes", ("decided".into(), 1, 1)),
+            (
+                "last request reserved",
+                ("allowance_exhausted".into(), 0, 0)
+            ),
+            ("grant revoked", ("NotFound".into(), 0, 0)),
+        ]
+    );
+}
+
+/// EX-298: the selector shares the hourly limits with the other providers, so
+/// it counts the same calls, by the limits of the moment it reserves, and only
+/// for a caller that may still ask.
+#[tokio::test]
+async fn jev_counts_every_call_of_the_project_against_the_limits_at_the_reservation() {
+    // The table lock below must hold up no other test's selector.
+    let (pool, _scratch) = crate::db::scratch::ScratchDatabase::migrated("jevcounts").await;
+    let mut seen = Vec::new();
+    for case in [
+        "nothing changes during the wait",
+        "another project's call on this memory",
+        "limit lowered during the wait",
+        "nothing changes during the counts",
+        "grant expires during the counts",
+    ] {
+        let (f, recorded) = one_memory(empty_fixture_with_pool(pool.clone()).await).await;
+        let hourly = |limit: i32| {
+            sqlx::query("UPDATE memory_provider_policies SET policy=jsonb_set(policy,'{limits,requests_per_hour}',to_jsonb($2::int)),revision=revision+1 WHERE scope_id=$1")
+                .bind(f.scope.binding_id).bind(limit).execute(&f.pool)
+        };
+        let other = Uuid::new_v4();
+        sqlx::query("INSERT INTO memory_facade_bindings SELECT (jsonb_populate_record(b,$2)).* FROM memory_facade_bindings b WHERE id=$1")
+            .bind(f.scope.binding_id)
+            .bind(json!({"id":other,"upstream_project_id":"another-project","repository_id":Uuid::new_v4()}))
+            .execute(&f.pool).await.unwrap();
+        // One request of the hour is used. Its item belongs to this project.
+        sqlx::query("INSERT INTO memory_provider_usage(id,tenant_id,binding_id,actor_id,surface,assignment_revision,assignment,state,purpose,requests_reserved,reserved_microusd,lineages,incarnations,expires_at) SELECT gen_random_uuid(),$1,$2,$3,'memory.usefulness_judge',1,'{}','succeeded','learning',1,0,array_agg(DISTINCT lineage_id),'{}',clock_timestamp() FROM memory_item_versions WHERE binding_id=$4")
+            .bind(f.scope.tenant_id).bind(other).bind(f.scope.actor_id).bind(f.scope.binding_id)
+            .execute(&f.pool).await.unwrap();
+        hourly(if case.starts_with("another") { 1 } else { 2 })
+            .await
+            .unwrap();
+        let counts = case.ends_with("counts");
+        let mut held = f.pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *held)
+            .await
+            .unwrap();
+        if counts {
+            sqlx::query("LOCK TABLE memory_jev_usage IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *held)
+                .await
+                .unwrap();
+        } else {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,24024))")
+                .bind(crate::memory::providers::registry::admission_lock(
+                    f.scope.tenant_id,
+                    false,
+                ))
+                .execute(&mut *held)
+                .await
+                .unwrap();
+        }
+        // No deadline can end the lookup before or during the wait.
+        let _clock = timing::test_clock::pause().await;
+        let recall = lookup(&f);
+        while if counts {
+            // The wait is in the counts, under the reservation lock.
+            !crate::db::scratch::holder_waits(&f.pool, reservation_lock(&f)).await
+        } else {
+            crate::db::scratch::waiting_behind(&f.pool, pid).await == 0
+        } {
+            assert!(!recall.is_finished(), "{case}: never came to the wait");
+        }
+        if case.starts_with("limit") {
+            hourly(1).await.unwrap();
+        }
+        if case.starts_with("grant") {
+            sqlx::query("UPDATE memory_facade_grants SET expires_at=clock_timestamp() WHERE id=$1")
+                .bind(f.grant)
+                .execute(&f.pool)
+                .await
+                .unwrap();
+        }
+        held.rollback().await.unwrap();
+        seen.push((case, outcome(&f, &recorded, recall).await));
+        tokio::time::resume();
+    }
+    let exhausted = || ("allowance_exhausted".to_owned(), 0, 0);
+    assert_eq!(
+        seen,
+        [
+            ("nothing changes during the wait", ("decided".into(), 1, 1)),
+            ("another project's call on this memory", exhausted()),
+            ("limit lowered during the wait", exhausted()),
+            (
+                "nothing changes during the counts",
+                ("decided".into(), 1, 1)
+            ),
+            ("grant expires during the counts", ("NotFound".into(), 0, 0)),
+        ]
+    );
+}

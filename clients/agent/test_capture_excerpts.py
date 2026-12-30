@@ -137,10 +137,6 @@ class Conversation(unittest.TestCase):
         self.assertLessEqual(len(text.encode()), 4800)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class WrittenWork(unittest.TestCase):
     """EX-197: the Markdown a session's branch adds, as its own Writer handoffs."""
 
@@ -299,3 +295,72 @@ class WrittenWork(unittest.TestCase):
             # The conversation handoff is unchanged by written work.
             from capture.excerpts import conversation_parts
             self.assertNotIn("Written", json.dumps(conversation_parts(dict(progress), "Done.")))
+
+
+CHILD = "01234567-89ab-4cde-8123-456789abcdef"
+QUESTION = "12345678-9abc-4def-8123-456789abcdef"
+HEADER = "# AGENTS.md instructions for /tmp/demo\n\n<INSTRUCTIONS>\nHarness text.\n</INSTRUCTIONS>"
+HELD = ("Held notes (information only; no reply needed):\n"
+        "- from Review (12345678): One | Two\n- from session 12345678: Three")
+SKIPPED = f"Its lead {CHILD} has ended or its host is offline, so the question came to you directly. "
+ASK = f"Managed child {CHILD} asks: "
+ANSWER = f'Use answer_child(question_id="{QUESTION}", answer=...)'
+ROOT = f"{ANSWER} after obtaining the answer; ask the operator if needed."
+LEAD = (f'{ANSWER}, or escalate_question(question_id="{QUESTION}", note=...) '
+        'to pass it to your parent when you cannot answer it.')
+
+
+class OwnerInputs(unittest.TestCase):
+    def test_exact_wakes_and_similar_owner_text(self):
+        from capture.excerpts import owner_request
+        for prefix in ("", HELD + "\n\n", HELD + "x" * (12000 - len(HELD)) + "…\n\n"):
+            for route in ("", SKIPPED):
+                for how in (ROOT, LEAD):
+                    wake = prefix + route + ASK + "Use this?\n" + "例" * 800 + " " + how
+                    self.assertEqual(owner_request(wake), "")
+        self.assertEqual(owner_request(HELD), "")
+        self.assertEqual(owner_request(HELD + "\n\nUse the red shelf."), "Use the red shelf.")
+        self.assertEqual(owner_request(HEADER.splitlines()[0]), "")
+        context = "<environment_context>metadata</environment_context>"
+        self.assertEqual(owner_request(HEADER + "\n" + context + "\nReal request."), "Real request.")
+        example = ASK + "Proceed? " + ROOT
+        for request in ("Why did it say " + example, "> " + example, example + "\nNo, start over.",
+                        ASK + "What does answer_child mean?", "Managed child care matters.",
+                        "# AGENTS.md instructions for contributors need work.", "Please quote:\n" + HEADER,
+                        ASK + "Proceed? " + LEAD.replace(QUESTION, CHILD, 1),
+                        "Held notes (information only; no reply needed):\nPlease explain."):
+            self.assertEqual(owner_request(request), request)
+
+    def test_resume_keeps_both_answers_and_real_long_redirects_in_order(self):
+        wake = HELD + "\n\n" + SKIPPED + ASK + "Proceed? " + LEAD
+        redirect = ASK + "例" * 900 + " is an example, skip that and check the index."
+        for agent, parser in (("claude", _parse_transcript), ("codex", _parse_codex_rollout)):
+            with self.subTest(agent=agent), tempfile.TemporaryDirectory() as root:
+                path = Path(root) / "turns.jsonl"
+                rows = [message(agent, "user", HEADER), message(agent, "user", "Check the shelf."),
+                        message(agent, "assistant", "Found it."), message(agent, "user", wake)]
+                write(path, rows)
+                cursor = parser(str(path))[-2]
+                self.assertEqual(cursor["prompt_count"], 1)
+                rows.extend([message(agent, "assistant", "Rechecked."), message(agent, "user", redirect),
+                             message(agent, "user", wake)])
+                write(path, rows)
+                resumed = parser(str(path), cursor)
+                self.assertEqual(resumed[0], ["Check the shelf.", redirect[:600]])
+                self.assertEqual(conversation(resumed), conversation(parser(str(path))))
+                self.assertEqual(resumed[-2]["conversation"], [
+                    ["user", "Check the shelf."], ["assistant", "Found it."],
+                    ["assistant", "Rechecked."], ["user", redirect]])
+
+    def test_old_extracted_cursor_cannot_recover_lost_prompts_or_replay(self):
+        from capture.common import upgrade_prompt_history
+        cursor = dict(first_prompt=HEADER, last_prompt=(SKIPPED + ASK + "x" * 600)[:600],
+                      byte_offset=9000, conversation=[])
+        upgrade_prompt_history(cursor)
+        self.assertEqual([cursor["first_prompt"], cursor["last_prompt"]], ["", ""])
+        self.assertEqual(cursor["byte_offset"], 9000)
+        self.assertEqual(cursor["conversation"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

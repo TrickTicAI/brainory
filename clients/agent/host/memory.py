@@ -9,10 +9,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import time
 import uuid
 from capture.transport import ClientError
-from .client import GLOBAL, HostClient, detect_project, legs, scope_name, state_path
+from .client import GLOBAL, HostClient, detect_project, legs, mark, private_dir, scope_name, state_path
 
 CONTRACT = "tricktic.memory.client-recall.v2"
 SOURCE = {"type": "agent_note", "id": "tricktic-memory-client",
@@ -36,19 +37,33 @@ def _error(reply):
     return None
 
 
-def _clients(arguments, cwd, config):
+def _clients(arguments, cwd, config, **known):
     named = ([arguments["scope"]] if arguments.get("scope") is not None else []) + list(arguments.get("scopes") or [])
     if named:
         return [HostClient(scope_name(v), config) for v in named[:20]], True
-    return legs(cwd, config), False
+    return legs(cwd, config, **known), False
 
 
-def recall(arguments, cwd=None, config=None, *, session=None):
+class Unsaved(ClientError):
+    """An automatic lookup whose receipts could not be saved. `reply` is what it
+    found: only to tell whether something was lost, never to be shown.
+    `complete`: every scope answered."""
+
+    def __init__(self, cause, reply, complete):
+        super().__init__("receipt_unsaved", True)
+        self.cause, self.reply, self.complete = cause, reply, complete
+
+
+def recall(arguments, cwd=None, config=None, *, session=None, confirms=False, **known):
+    """`project=` when the caller already detected this checkout's project.
+    `confirms`: the next prompt notices when this answer was never shown. Only
+    then may automatic lookups overlap: global memory can answer, and count its
+    standing instructions as sent, while the project lookup fails."""
     from .client import caller_session
     identity = session
     if identity is None and not arguments.get("session_id"):
         identity = caller_session()
-    clients, explicit = _clients(arguments, cwd, config)
+    clients, explicit = _clients(arguments, cwd, config, **known)
     budget = dict(arguments.get("budget") or {})
     if not arguments.get("automatic"):
         budget.setdefault("max_items", 8)
@@ -66,20 +81,26 @@ def recall(arguments, cwd=None, config=None, *, session=None):
     for client in clients:
         client.recall_session = identity
 
-    paired_asked = (measurable and len(clients) == 2 and not explicit and not arguments.get("automatic")
-                    and not arguments.get("session_id"))
-    if paired_asked:
-        clients[0].request_parallel_asked = True
+    paired = measurable and len(clients) == 2 and not explicit and not arguments.get("session_id")
+    if paired and (confirms or not arguments.get("automatic")):
+        clients[0].request_parallel = "automatic" if arguments.get("automatic") else "asked"
     scope_denied = {"policy_denied", "capability_denied", "not_found"}
 
-    def lookup(index, client):
+    def request(index, client):
         args = {k: v for k, v in arguments.items() if k not in {"scope", "scopes", "budget"}}
         if not arguments.get("automatic") and client.scope == GLOBAL and clients[0].scope.startswith("project:"):
             args.setdefault("project_context", clients[0].scope[8:])
         args["budget"] = scope_budget(budget, index, len(clients), prefer_project)
         if event:
             args["composition"] = event
-        return client._rpc("recall", args, True)
+        return args
+
+    def lookup(client, args):
+        """A refusal inside a JSON-RPC reply counts like a refused request."""
+        reply = client._rpc("recall", args, True)
+        if _error(reply):
+            raise ClientError(_error(reply))
+        return reply
 
     def fetch():
         nonlocal origin, event, prefer_project
@@ -88,9 +109,9 @@ def recall(arguments, cwd=None, config=None, *, session=None):
                 if origin is None:
                     event = begin_event(client, arguments, len(clients) - index) if measurable else None
                     origin = client
-                if index == 0 and event and paired_asked and getattr(client, "parallel_asked_ready", False):
+                if index == 0 and event and paired and getattr(client, "parallel_ready", False):
                     break
-                reply = lookup(index, client)
+                reply = lookup(client, request(index, client))
             except ClientError as exc:
                 if not explicit and client.scope != GLOBAL and exc.reason in scope_denied:
                     origin, event, prefer_project = None, None, False
@@ -104,31 +125,61 @@ def recall(arguments, cwd=None, config=None, *, session=None):
         # HTTP reads, then compose in the same order as a serial lookup.
         from concurrent.futures import ThreadPoolExecutor
         project, owner = clients
+        # Both requests are complete before either is sent: the fallback below
+        # changes what `request` reads.
+        asked = [request(index, client) for index, client in enumerate(clients)]
         with ThreadPoolExecutor(max_workers=1) as pool:
-            other = pool.submit(lookup, 1, owner)
+            other = pool.submit(lookup, owner, asked[1])
             try:
-                project_reply = lookup(0, project)
+                project_reply = lookup(project, asked[0])
             except ClientError as exc:
                 if exc.reason not in scope_denied:
                     raise
             else:
                 yield project, project_reply
-            yield owner, other.result()
+                yield owner, other.result()
+                return
+            # The project was refused after it admitted the ticket. Global
+            # memory still serves this session, but that ticket can no longer
+            # prove its output. Ask again only when it was refused too.
+            origin, event, prefer_project = None, None, False
+            try:
+                owner_reply = other.result()
+            except ClientError as exc:
+                if exc.reason not in scope_denied:
+                    raise
+                event = begin_event(owner, arguments, 1)
+                origin, owner_reply = owner, lookup(owner, request(1, owner))
+            yield owner, owner_reply
 
-    for client, reply in fetch():
-        if _error(reply):
-            raise ClientError(_error(reply))
-        result = reply.get("result", {})
-        data = result.get("structuredContent", {}).get("recall", {})
-        if not data.get("recall_id") or not isinstance(result.get("content"), list):
-            raise ClientError("invalid_response")
-        remember_receipt(client.scope, data)
-        results.append({"scope": client.scope, "result": result})
-        content.extend(result["content"])
+    unsaved, complete = None, True
+    try:
+        for client, reply in fetch():
+            result = reply.get("result", {})
+            data = result.get("structuredContent", {}).get("recall", {})
+            if not data.get("recall_id") or not isinstance(result.get("content"), list):
+                raise ClientError("invalid_response")
+            # Before anything is shown: a short handle means nothing without its
+            # receipt. The project's is saved while the global lookup still runs.
+            if unsaved is None:
+                try:
+                    remember_receipt(client.scope, data, RECEIPT_WAIT if arguments.get("automatic") else ASKED_RECEIPT_WAIT)
+                except (ClientError, OSError, sqlite3.Error) as exc:
+                    if not arguments.get("automatic"):
+                        raise ClientError("receipt_unsaved", True) from None
+                    unsaved = exc  # The other half still says whether anything was lost.
+            results.append({"scope": client.scope, "result": result})
+            content.extend(result["content"])
+    except ClientError:
+        if unsaved is None:
+            raise
+        complete = False
     if not results:
         raise ClientError("policy_denied")
     reply = {"jsonrpc": "2.0", "id": 1, "result": {"content": content,
             "structuredContent": {"contract": CONTRACT, "results": results}}}
+    if unsaved is not None:
+        raise Unsaved(unsaved, reply, complete)
     if arguments.get("automatic"):
         pending_output(origin, event, reply)
     return reply
@@ -157,13 +208,20 @@ def recall_items(data):
     return out
 
 
+RECEIPT_WAIT = 5  # Seconds. Receipts are held for one short transaction.
+# An asked recall may wait longer, for a slow moment of the disk (EX-296). A hook may not:
+# its host stops it. Codex ends a tool call after 90 seconds. Finding the project (3), the
+# registration (4) and two lookups one after the other (32 each) leave 19 for two receipts.
+ASKED_RECEIPT_WAIT = 9
+
+
 def _receipts():
     from capture.state import State
     root = state_path() / "receipts"
     return State(root)
 
 
-def remember_receipt(scope, data):
+def remember_receipt(scope, data, wait=RECEIPT_WAIT):
     state = _receipts()
     rules = data.get("rules_brief") if isinstance(data.get("rules_brief"), dict) else {}
     # EX-184/203: rules delivered with this receipt are marked through it too.
@@ -172,13 +230,48 @@ def remember_receipt(scope, data):
     if isinstance(book, dict):
         ruled.extend(i.get("id") for i in book.get("items") or [] if isinstance(i, dict))
     try:
-        with state.locked():
+        with state.locked(wait):
             state.db.execute("CREATE TABLE IF NOT EXISTS recall_routes (receipt TEXT PRIMARY KEY, scope TEXT NOT NULL, items TEXT NOT NULL, created REAL NOT NULL)")
             ids = [v for v in [*data.get("memory_item_ids", []), *ruled] if isinstance(v, str) and len(v) <= 256][:1000]
             state.db.execute("INSERT OR REPLACE INTO recall_routes VALUES(?,?,?,?)",
                              (str(uuid.UUID(str(data["recall_id"]))), scope, json.dumps(ids), time.time()))
     finally:
         state.close()
+
+
+DROPPED_SECONDS = 7 * 86400
+DROPPED_LIMIT = 200
+
+
+def note_dropped(exc):
+    """A briefing was found but not shown, because its receipts could not be
+    saved. Leaves when and why, never what: `tricktic-mem status` counts these."""
+    from capture.state import Busy
+    busy = isinstance(exc, Busy) or isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc)
+    try:
+        root, now = private_dir("dropped-briefings"), int(time.time())
+        kept = sorted(root.iterdir())
+        for path in kept[:-DROPPED_LIMIT] + [p for p in kept[-DROPPED_LIMIT:] if _dropped_at(p) < now - DROPPED_SECONDS]:
+            path.unlink(missing_ok=True)
+        mark(root / f"{now}.{'receipts_busy' if busy else 'receipts_unwritable'}.{uuid.uuid4().hex}")
+    except (ClientError, OSError):
+        pass  # Not even an empty file can be made in this home.
+
+
+def _dropped_at(path):
+    at = path.name.partition(".")[0]
+    return int(at) if at.isdecimal() else 0
+
+
+def dropped_briefings():
+    """How many briefings this home dropped in the last seven days, and why."""
+    root, since = state_path() / "dropped-briefings", time.time() - DROPPED_SECONDS
+    rows = sorted((_dropped_at(p), p.name.split(".")[1]) for p in root.iterdir() if _dropped_at(p) >= since) if root.is_dir() else []
+    if not rows:
+        return {"state": "healthy", "last_7_days": 0}
+    reasons = [reason for _, reason in rows]
+    return {"state": "degraded", "last_7_days": len(rows), "reasons": {r: reasons.count(r) for r in sorted(set(reasons))},
+            "last_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(rows[-1][0]))}
 
 
 def _receipt_scope(receipt, item):
@@ -188,7 +281,7 @@ def _receipt_scope(receipt, item):
         return None
     state = _receipts()
     try:
-        with state.locked():
+        with state.locked(RECEIPT_WAIT):
             state.db.execute("CREATE TABLE IF NOT EXISTS recall_routes (receipt TEXT PRIMARY KEY, scope TEXT NOT NULL, items TEXT NOT NULL, created REAL NOT NULL)")
             row = state.db.execute("SELECT scope,items FROM recall_routes WHERE receipt=?", (receipt,)).fetchone()
     finally:
@@ -214,15 +307,15 @@ def handle(item_id):
 
 def resolve(arguments):
     """A short handle from a task start, as `memory_item_id`, becomes the full id
-    through the receipts this home kept for its deliveries; for a mark, the
-    receipt that delivered it becomes `recall_id`. The given receipt is searched
-    first. Ambiguous or unknown handles are left as they are."""
+    through the receipts this home kept for its deliveries. A mark without a
+    receipt gets the one that delivered it; a given receipt is searched first
+    and never replaced. Ambiguous or unknown handles are left as they are."""
     target = arguments.get("memory_item_id")
     if not isinstance(target, str) or not HANDLE.fullmatch(target):
         return arguments
     state = _receipts()
     try:
-        with state.locked():
+        with state.locked(RECEIPT_WAIT):
             state.db.execute("CREATE TABLE IF NOT EXISTS recall_routes (receipt TEXT PRIMARY KEY, scope TEXT NOT NULL, items TEXT NOT NULL, created REAL NOT NULL)")
             rows = state.db.execute("SELECT receipt,items FROM recall_routes WHERE created>=? ORDER BY created DESC LIMIT ?",
                                     (time.time() - RESOLVE_SECONDS, RESOLVE_ROWS)).fetchall()
@@ -236,11 +329,11 @@ def resolve(arguments):
             if handle(item) == target:
                 found.append((receipt, item))
     given = arguments.get("recall_id")
-    pick = [f for f in found if f[0] == given] or found
+    pick = [f for f in found if f[0] == str(given).lower()] or found
     if len({item for _, item in pick}) != 1:
         return arguments
     out = dict(arguments, memory_item_id=pick[0][1])
-    if "recall_id" in arguments or "verdict" in arguments:
+    if not given and ("recall_id" in arguments or "verdict" in arguments):
         out["recall_id"] = pick[0][0]
     return out
 
@@ -382,7 +475,7 @@ def context_pack(arguments, cwd=None, config=None, *, session=None):
         client.recall_session = caller_session()
     pack = client.request("/context-pack", body)
     for data in pack_receipts(pack):
-        remember_receipt(client.scope, data)
+        remember_receipt(client.scope, data, ASKED_RECEIPT_WAIT)
     return pack
 
 

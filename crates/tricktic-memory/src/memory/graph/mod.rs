@@ -20,7 +20,9 @@ mod clusters;
 #[cfg(test)]
 pub(in crate::memory) mod connections;
 mod recall;
+#[cfg(test)]
 pub(in crate::memory) use recall::recall_context;
+pub(in crate::memory) use recall::recall_contexts;
 mod curation;
 mod dispatch;
 pub mod family;

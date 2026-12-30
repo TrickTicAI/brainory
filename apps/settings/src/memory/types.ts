@@ -156,6 +156,8 @@ export type ScoreSet = Record<ScoreKey, Measurement>
 export const trendDays = ['1', '7', '30'] as const
 export type TrendDays = (typeof trendDays)[number]
 export interface AutomaticInjection {
+  confirmed?: number | null
+  unknown?: number | null
   injection_rate: number | null
   lookups: number | null
   empty_share: number | null
@@ -176,6 +178,7 @@ export interface HelpingEvidence {
 }
 /** Scorecard v5: how much automatic memory was checked, and how much of what was checked helped. */
 export interface InjectionQuality {
+  unknown_receipts?: number | null
   checked?: number
   distinct_items?: number | null
   distinct_sessions?: number | null

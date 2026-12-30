@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import socketserver
 import subprocess
 import sys
@@ -23,6 +24,24 @@ from installer import agents, muse, native
 class Service(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def standing(self, scope, arguments, data):
+        """The service's rule (context/standing/delivery.rs): one digest over the
+        instructions and the client's fingerprints, counted as sent here."""
+        s, source = self.server, arguments.get("query_source", "")
+        if source.startswith("skip_") and source != "skip_task_unchanged":
+            return
+        text, key = s.standing.get(scope), (scope, self.headers.get("X-Memory-Session-Id"))
+        digest, old = (text, tuple(arguments["instruction_fingerprints"])), s.digests.get(key)
+        brief = {"version": "tricktic.memory.standing.v1", "state": "unchanged"}
+        if digest != old:
+            s.digests[key] = digest
+            lines = [f"Standing {scope} replaces prior."] if text or old else []
+            if text:
+                lines.append(f"- {text}")
+                data["items"].append({"id": "mem_standing", "revision": 1, "standing": {}, "injection_text": lines[1]})
+            brief.update(state="updated", text="\n".join(lines))
+        data["standing_brief"] = brief
 
     def reply(self, status, body):
         raw = json.dumps(body).encode()
@@ -47,6 +66,15 @@ class Service(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         scope = self.headers.get("X-Memory-Scope")
         if self.path.endswith("/recall-events"):
+            if getattr(s, "events", None) is not None:
+                s.events.append((scope, body))
+                if body["action"] == "acknowledge_output":
+                    return self.reply(200, {"contract": "memory.recall-event/v1", "acknowledged": True})
+                reply = {"contract": "memory.recall-event/v1", "event_id": str(uuid.uuid4()),
+                         "ticket": str(uuid.uuid4()), "item_output": True}
+                if s.parallel_automatic and self.headers.get("X-Memory-Parallel-Automatic") == "1":
+                    reply["parallel_automatic"] = True
+                return self.reply(200, reply)
             if getattr(s, "parallel_event", None) and self.headers.get("X-Memory-Parallel-Asked") == "1":
                 return self.reply(200, dict(s.parallel_event, contract="memory.recall-event/v1", parallel_asked=True))
             return self.reply(404, {"code": "not_found"})
@@ -71,10 +99,22 @@ class Service(BaseHTTPRequestHandler):
                 return self.reply(501, {"code": "capture_unsupported"})
             return self.reply(200, {"id": str(uuid.uuid4()), "phase": body["phase"], "replayed": False})
         name = body["params"]["name"]
+        if name == "recall" and scope in getattr(s, "refused_in_reply", ()):
+            s.refused_in_reply.remove(scope)
+            return self.reply(200, {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "data": {"code": "capability_denied"}}})
+        if name == "recall" and scope in getattr(s, "failing", ()):
+            return self.reply(504, {"code": "provider_timeout"})
         if name == "recall":
             recall_id = str(uuid.uuid4())
-            items = [{"id": f"mem_{scope}", "title": f"Fact in {scope}"}]
+            items = [] if getattr(s, "empty", False) else [{"id": f"mem_{scope}", "title": f"Fact in {scope}"}]
             data = {"recall_id": recall_id, "items": items, "memory_item_ids": [i["id"] for i in items]}
+            if getattr(s, "events", None) is not None:
+                # What a hook needs to confirm the rows it printed.
+                for item in items:
+                    item.update(revision=1, injection_text=f"- Fact in {scope}")
+                data["scopes"] = [{"type": "global_user" if scope == "global_user" else "project"}]
+            if getattr(s, "standing", None) is not None:
+                self.standing(scope, body["params"]["arguments"], data)
             payload = {"event_id": recall_id, "recall": data}
             s.receipts[recall_id] = (scope, data["memory_item_ids"])
             return self.reply(200, {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": json.dumps(payload)}], "structuredContent": payload}})
@@ -276,6 +316,487 @@ class MemoryTests(Fixture):
             data = leg["result"]["structuredContent"]["recall"]
             self.assertEqual(memory._receipt_scope(data["recall_id"], data["memory_item_ids"][0]), leg["scope"])
 
+    def automatic(self, parallel, confirms=True):
+        """One automatic lookup against an event-aware service: (reply, how many
+        lookups overlapped at most, lookup scopes in order of arrival)."""
+        self.server.events, self.server.parallel_automatic = [], parallel
+        active, most, order, lock, both = 0, 0, [], threading.Lock(), threading.Event()
+        original = client.HostClient._rpc
+        def watched(leg, name, arguments, read_only):
+            nonlocal active, most
+            with lock:
+                active += 1
+                most = max(most, active)
+                order.append(leg.scope)
+                if active == 2:
+                    both.set()
+            try:
+                if parallel:
+                    both.wait(5)
+                return original(leg, name, arguments, read_only)
+            finally:
+                with lock:
+                    active -= 1
+        from capture import profiles
+        profiles.reset_output()
+        self.addCleanup(profiles.reset_output)
+        with patch.object(client.HostClient, "_rpc", watched):
+            reply = memory.recall({"query": "x", "automatic": True, "query_source": "task_start",
+                                   "budget": {"max_chars": 12000}}, self.repo, confirms=confirms)
+        return reply, most, order
+
+    def test_automatic_recall_overlaps_both_scopes_and_keeps_order_budget_and_acknowledgement(self):
+        from capture import profiles
+        reply, most, _ = self.automatic(parallel=True)
+        self.assertEqual(most, 2)
+        self.assertEqual([leg["scope"] for leg in reply["result"]["structuredContent"]["results"]],
+                         ["project:my-repo", "global_user"])
+        calls = [body["params"]["arguments"] for path, body, _ in self.server.requests if path.endswith("/mcp")]
+        self.assertEqual([c["budget"] for c in calls], [{"max_chars": 6000}] * 2)
+        (scope, begin), = self.server.events
+        self.assertEqual((scope, begin["automatic"], begin["expected_legs"]), ("project:my-repo", True, 2))
+        self.assertEqual(calls[0]["composition"], calls[1]["composition"])
+        (origin, event, held), = profiles._OUTPUT.get()
+        self.assertEqual((origin.scope, dict(event), held), ("project:my-repo", calls[0]["composition"], reply))
+
+    def test_automatic_recall_stays_serial_with_an_older_service(self):
+        reply, most, order = self.automatic(parallel=False)
+        self.assertEqual((most, order), (1, ["project:my-repo", "global_user"]))
+        self.assertEqual(len(reply["result"]["structuredContent"]["results"]), 2)
+
+    def test_a_caller_that_never_confirms_its_output_keeps_the_serial_order(self):
+        # Nobody would notice that global memory answered a start that failed.
+        self.server.events, self.server.parallel_automatic = [], True
+        with patch.object(client.HostClient, "request", autospec=True, side_effect=client.HostClient.request) as sent:
+            memory.recall({"query": "x", "automatic": True}, self.repo)
+        self.assertEqual({call.args[0].request_parallel for call in sent.call_args_list}, {None})
+
+    def refused(self, *raised, in_reply=()):
+        """The project admits the ticket, then each named lookup is refused once:
+        `raised` as an HTTP 403, `in_reply` inside an HTTP 200 JSON-RPC reply."""
+        from capture import profiles
+        self.server.events, self.server.parallel_automatic = [], True
+        self.server.refused_in_reply = list(in_reply)
+        original, left, lookups = client.HostClient._rpc, set(raised), []
+        def denied(leg, name, arguments, read_only):
+            lookups.append((leg.scope, arguments["budget"], "composition" in arguments))
+            if leg.scope in left:
+                left.discard(leg.scope)
+                raise ClientError("capability_denied", status=403)
+            return original(leg, name, arguments, read_only)
+        profiles.reset_output()
+        self.addCleanup(profiles.reset_output)
+        with patch.object(client.HostClient, "_rpc", denied):
+            reply = memory.recall({"query": "x", "automatic": True, "budget": {"max_chars": 12000}}, self.repo, confirms=True)
+        self.assertEqual([leg["scope"] for leg in reply["result"]["structuredContent"]["results"]], ["global_user"])
+        return sorted(scope for scope, _, _ in lookups), profiles._OUTPUT.get()
+
+    def test_a_project_refused_mid_lookup_keeps_the_global_answer_without_claiming_its_output(self):
+        for refusal in ({"in_reply": ["project:my-repo"]}, None):
+            with self.subTest(refusal):
+                lookups, pending = self.refused(**refusal) if refusal else self.refused("project:my-repo")
+                self.assertEqual((lookups, pending), (["global_user", "project:my-repo"], ()))
+
+    def test_global_memory_refused_with_its_project_is_asked_again_on_its_own_ticket(self):
+        both = ["project:my-repo", "global_user"]
+        # The service refuses a withdrawn project at the door and the ticket it
+        # invalidated inside the other reply, or any mix of the two.
+        for raised in ([], both[:1], both[1:], both):
+            with self.subTest(raised=raised):
+                lookups, pending = self.refused(*raised, in_reply=[s for s in both if s not in raised])
+                self.assertEqual(lookups, ["global_user", "global_user", "project:my-repo"])
+                self.assertEqual([(s, b["expected_legs"]) for s, b in self.server.events], [("project:my-repo", 2), ("global_user", 1)])
+                self.assertEqual([origin.scope for origin, _, _ in pending], ["global_user"])
+
+    def test_another_failure_inside_a_reply_still_prints_nothing(self):
+        def failing(leg, name, arguments, read_only):
+            if leg.scope == "global_user":
+                return {"error": {"data": {"code": "provider_timeout"}}}
+            raise ClientError("capability_denied", status=403)
+        self.server.events, self.server.parallel_automatic = [], True
+        with patch.object(client.HostClient, "_rpc", failing), self.assertRaises(ClientError) as failed:
+            memory.recall({"query": "x", "automatic": True}, self.repo, confirms=True)
+        self.assertEqual(failed.exception.reason, "provider_timeout")
+
+    def test_a_fast_refusal_does_not_change_the_request_already_under_way(self):
+        # M1: the global worker starts only after the project's refusal is handled.
+        from concurrent.futures import Future
+        self.server.parallel_event = {"event_id": str(uuid.uuid4()), "ticket": str(uuid.uuid4())}
+        class Late:
+            def __init__(self, **_): pass
+            def __enter__(self): return self
+            def __exit__(self, *_): return False
+            def submit(self, work, *args):
+                late = Future()
+                late.result = lambda: work(*args)
+                return late
+        asked = []
+        def denied(leg, name, arguments, read_only):
+            asked.append((leg.scope, arguments["budget"], "composition" in arguments))
+            if leg.scope != "global_user":
+                raise ClientError("capability_denied", status=403)
+            return {"result": {"content": [], "structuredContent": {"recall": {"recall_id": str(uuid.uuid4()), "items": []}}}}
+        with patch("concurrent.futures.ThreadPoolExecutor", Late), patch.object(client.HostClient, "_rpc", denied):
+            memory.recall({"query": "x"}, self.repo)
+        self.assertEqual(asked, [("project:my-repo", {"max_items": 5}, True), ("global_user", {"max_items": 3}, True)])
+
+    def run_hook(self, agent, payload):
+        """The installed command in this process: its printed text."""
+        import io
+        import memory_session_hook
+        stream, stdout = io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode())), io.StringIO()
+        with patch.object(memory_session_hook, "ade_session", return_value=False), \
+                patch("sys.stdin", stream), patch("sys.stdout", stdout):
+            self.assertEqual(memory_session_hook.main(agent), 0)
+        return stdout.getvalue()
+
+    def start(self, session, event="UserPromptSubmit", **more):
+        return {"cwd": str(self.repo), "session_id": session, "hook_event_name": event,
+                "prompt": "Repair the synthetic parser", **more}
+
+    def acknowledged(self):
+        return [body for _, body in self.server.events if body["action"] == "acknowledge_output"]
+
+    def test_receipts_are_saved_before_their_handles_are_shown(self):
+        self.server.events, self.server.parallel_automatic = [], True
+        import memory_session_hook
+        original, saved = memory_session_hook.emit, []
+        def emit(payload, text):
+            saved.extend(memory._receipt_scope(receipt, None) for receipt in self.server.receipts)
+            return original(payload, text)
+        for agent in ("claude", "codex"):
+            saved.clear()
+            self.server.receipts.clear()
+            with patch.object(memory_session_hook, "emit", emit):
+                self.assertIn("Fact in", self.run_hook(agent, self.start(f"saved-{agent}")))
+            self.assertEqual(sorted(saved), ["global_user", "project:my-repo"])
+
+    def test_nothing_is_shown_or_confirmed_when_a_receipt_cannot_be_saved(self):
+        self.server.events, self.server.parallel_automatic = [], True
+        self.run_hook("claude", self.start("earlier"))
+        state = memory._receipts()
+        with state.locked():
+            state.db.execute("CREATE TRIGGER full BEFORE INSERT ON recall_routes BEGIN SELECT RAISE(ABORT, 'synthetic full disk'); END")
+        state.close()
+        for agent in ("claude", "codex"):
+            self.server.events.clear()
+            self.server.receipts.clear()
+            self.assertEqual(self.run_hook(agent, self.start(f"unsaved-{agent}")), "")
+            self.assertEqual(self.acknowledged(), [])
+            self.assertTrue(self.server.receipts)
+
+    def test_the_next_prompt_asks_again_for_a_briefing_whose_receipt_was_not_saved(self):
+        from capture.state import Busy
+        original = memory.remember_receipt
+        for parallel in (True, False):
+            for lost in ("project:my-repo", "global_user"):
+                for agent in ("claude", "codex"):
+                    with self.subTest(parallel=parallel, lost=lost, agent=agent):
+                        self.server.events, self.server.parallel_automatic = [], parallel
+                        session = f"again-{parallel}-{lost}-{agent}"
+                        def busy(scope, *more):
+                            if scope == lost:
+                                raise Busy()
+                            return original(scope, *more)
+                        asked = lambda: [body["params"]["arguments"]["query_source"] for path, body, _ in self.server.requests
+                                         if path.endswith("/mcp") and body["params"]["name"] == "recall"]
+                        self.server.requests.clear()
+                        with patch.object(memory, "remember_receipt", side_effect=busy):
+                            self.assertEqual(self.run_hook(agent, self.start(session)), "")
+                        self.assertEqual(asked(), ["task_start"] * 2)  # One lookup in each scope, no loop.
+                        self.server.requests.clear()
+                        self.assertIn("Fact in", self.run_hook(agent, self.start(session, prompt="Now check the other synthetic file")))
+                        self.assertEqual(asked(), ["task_start"] * 2)
+                        self.server.requests.clear()
+                        self.assertEqual(self.run_hook(agent, self.start(session, prompt="And the third one")), "")
+                        self.assertEqual(asked(), ["skip_task_unchanged"] * 2)
+
+    def sources(self):
+        """How each lookup since the last call named itself."""
+        asked = [body["params"]["arguments"]["query_source"] for path, body, _ in self.server.requests
+                 if path.endswith("/mcp") and body["params"]["name"] == "recall"]
+        self.server.requests.clear()
+        return asked
+
+    def test_a_disk_that_stays_full_costs_one_lookup_per_prompt_and_no_briefing(self):
+        import automatic_context
+        self.server.events, self.server.parallel_automatic = [], True
+        original, writes = automatic_context._write_boundary, []
+        def full(*args):  # The attempt is recorded; nothing more fits after it.
+            writes.append(None)
+            if len(writes) % 2 == 0:
+                raise OSError(28, "full")
+            return original(*args)
+        with patch.object(automatic_context, "_write_boundary", full), \
+                patch.object(memory, "remember_receipt", side_effect=OSError(28, "full")):
+            for prompt in ("Repair the synthetic parser", "Now check the other synthetic file", "And the third one"):
+                self.assertEqual(self.run_hook("claude", self.start("full", prompt=prompt)), "")
+                self.assertEqual(self.sources(), ["task_start"] * 2)
+                writes[:] = writes[:len(writes) // 2 * 2]
+        self.assertIn("Fact in", self.run_hook("claude", self.start("full", prompt="And the fourth one")))
+        self.assertEqual(self.sources(), ["task_start"] * 2)
+        self.assertEqual(self.run_hook("claude", self.start("full", prompt="And the fifth one")), "")
+        self.assertEqual(self.sources(), ["skip_task_unchanged"] * 2)
+
+    def test_a_failed_lookup_or_a_stopped_hook_leaves_the_task_open(self):
+        import memory_session_hook
+        self.server.events, self.server.parallel_automatic = [], True
+        self.server.failing = {"global_user"}
+        self.assertEqual(self.run_hook("claude", self.start("open")), "")
+        self.server.failing = set()
+        with patch.object(memory_session_hook, "emit", side_effect=RuntimeError("synthetic")):
+            self.assertEqual(self.run_hook("claude", self.start("open", prompt="Now check the other synthetic file")), "")
+        self.assertIn("Fact in", self.run_hook("claude", self.start("open", prompt="And the third one")))
+        self.assertEqual(self.sources(), ["task_start"] * 6)
+
+    def test_an_empty_answer_settles_the_task_although_its_receipt_was_not_saved(self):
+        from capture.state import Busy
+        self.server.events, self.server.parallel_automatic = [], True
+        self.server.empty = True
+        with patch.object(memory, "remember_receipt", side_effect=Busy()):
+            self.assertEqual(self.run_hook("claude", self.start("empty")), "")
+            self.assertEqual(self.run_hook("claude", self.start("empty", prompt="Now check the other synthetic file")), "")
+            self.assertEqual(self.sources(), ["task_start"] * 2 + ["skip_task_unchanged"] * 2)
+            # Half an answer is not an empty one.
+            self.server.failing = {"global_user"}
+            self.assertEqual(self.run_hook("claude", self.start("half")), "")
+            self.assertEqual(self.run_hook("claude", self.start("half", prompt="Now check the other synthetic file")), "")
+            self.assertEqual(self.sources(), ["task_start"] * 4)
+        self.assertEqual(memory.dropped_briefings()["last_7_days"], 0)
+
+    def test_only_a_prompt_that_had_something_to_show_counts_as_a_dropped_briefing(self):
+        from capture.state import Busy
+        self.server.events, self.server.parallel_automatic = [], True
+        self.assertIn("Fact in", self.run_hook("claude", self.start("counted")))
+        with patch.object(memory, "remember_receipt", side_effect=Busy()):
+            # Later prompts of the task look up standing instructions only; none changed.
+            self.assertEqual(self.run_hook("claude", self.start("counted", prompt="Now check the other synthetic file")), "")
+            self.assertEqual(memory.dropped_briefings()["last_7_days"], 0)
+            self.assertEqual(self.run_hook("claude", self.start("counted-too")), "")
+            self.assertEqual(memory.dropped_briefings()["last_7_days"], 1)
+
+    def test_a_briefing_dropped_for_its_receipts_leaves_a_reason_and_no_content(self):
+        import io
+        import sqlite3
+        from contextlib import redirect_stdout
+        from capture.state import Busy
+        from host import cli
+        def status():
+            with redirect_stdout(io.StringIO()) as out:
+                cli.doctor(False, str(self.repo))
+            return json.loads(out.getvalue())["dropped_briefings"]
+        self.server.events, self.server.parallel_automatic = [], True
+        self.assertEqual(status(), {"state": "healthy", "last_7_days": 0})
+        for number, failure in enumerate((Busy(), sqlite3.OperationalError("database is locked"),
+                                          sqlite3.OperationalError("attempt to write a readonly database"), OSError(28, "full"))):
+            with patch.object(memory, "remember_receipt", side_effect=failure):
+                self.assertEqual(self.run_hook("claude", self.start(f"dropped-{number}")), "")
+        report = status()
+        self.assertTrue(report.pop("last_at"))
+        self.assertEqual(report, {"state": "degraded", "last_7_days": 4, "reasons": {"receipts_busy": 2, "receipts_unwritable": 2}})
+        for path in (self.home / "state/dropped-briefings").iterdir():
+            self.assertEqual(path.stat().st_size, 0)
+            self.assertRegex(path.name, r"^\d+\.receipts_(busy|unwritable)\.[0-9a-f]{32}$")
+        # A deliberate lookup says so itself and is not counted.
+        with patch.object(memory, "remember_receipt", side_effect=OSError(28, "full")), self.assertRaises(ClientError) as failed:
+            memory.recall({"query": "x"}, self.repo)
+        self.assertEqual((failed.exception.reason, status()["last_7_days"]), ("receipt_unsaved", 4))
+        with patch("time.time", return_value=time.time() + memory.DROPPED_SECONDS + 60):
+            self.assertEqual(memory.dropped_briefings()["state"], "healthy")
+
+    def test_a_stalled_agent_that_holds_the_capture_lock_cannot_hold_back_the_exit(self):
+        from host import capture, hook
+        self.server.events, self.server.parallel_automatic = [], True
+        path = self.transcript("stalled", "Synthetic request")
+        holder = capture.HostState(capture._root("project:my-repo"))
+        self.addCleanup(holder.close)
+        fired = []
+        def alarm(*_):
+            fired.append(True)
+            raise AssertionError("the hook waited for the lock")
+        previous = signal.signal(signal.SIGALRM, alarm)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        with patch.object(hook, "ALONGSIDE_SECONDS", 0), holder.locked():
+            signal.alarm(60)  # Ends a hang; no assertion depends on the time.
+            try:
+                for event in ("SessionStart", "UserPromptSubmit"):
+                    for agent in ("claude", "codex"):
+                        with self.subTest(event=event, agent=agent):
+                            payload = self.start(f"stalled-{agent}-{event}", event, transcript_path=str(path), source="startup")
+                            before = len(self.acknowledged())
+                            self.assertIn("Fact in", self.run_hook(agent, payload))
+                            self.assertEqual(len(self.acknowledged()), before + 1)
+            finally:
+                signal.alarm(0)
+        self.assertEqual(fired, [])
+        # The Claude session was noted without the lock, so a later sweep closes it.
+        self.assertEqual(capture.sweep(now=time.time() + 2 * capture.IDLE_SECONDS), 1)
+
+    def test_a_skipped_checkpoint_and_an_unsent_queue_wait_for_the_next_hook(self):
+        from capture.state import DEADLINE, Busy
+        from host import capture
+        path = self.transcript("later", "Synthetic request")
+        payload = {"session_id": "later", "transcript_path": str(path), "cwd": str(self.repo), "hook_event_name": "Stop"}
+        handoffs = lambda: [c for c in self.server.requests if c[0].endswith("/host/handoff")]
+        holder = capture.HostState(capture._root("project:my-repo"))
+        self.addCleanup(holder.close)
+        token = DEADLINE.set(0)
+        self.addCleanup(DEADLINE.set, None)
+        with holder.locked(), self.assertRaises(Busy):
+            capture.capture(payload, "claude")
+        # The lock is free but the time is over: the span is queued, not sent.
+        self.assertEqual(capture.capture(payload, "claude"), "captured")
+        self.assertEqual(handoffs(), [])
+        DEADLINE.reset(token)
+        self.assertEqual(capture.capture(payload, "claude"), "unchanged")
+        self.assertEqual(len(handoffs()), 1)
+
+    def test_a_busy_lock_is_not_counted_against_an_idle_session(self):
+        from capture.state import DEADLINE, Busy
+        from host import capture
+        path = self.transcript("idle", "Synthetic request")
+        capture.note_session({"session_id": "idle", "transcript_path": str(path), "cwd": str(self.repo)}, "claude")
+        later = time.time() + 2 * capture.IDLE_SECONDS
+        with patch.object(capture, "capture", side_effect=Busy()):
+            self.assertEqual(capture.sweep(now=later), 0)
+        self.assertEqual(capture.sweep(now=later), 1)
+        self.assertIsNone(DEADLINE.get())
+
+    def note(self, session):
+        path = self.transcript(session, "Synthetic request")
+        capture.note_session({"session_id": session, "transcript_path": str(path), "cwd": str(self.repo)}, "claude")
+
+    def test_a_session_noted_while_the_database_is_busy_is_closed_by_a_later_sweep(self):
+        import sqlite3
+        root = capture._root("project:my-repo")
+        capture.HostState(root).close()
+        later = time.time() + 2 * capture.IDLE_SECONDS
+        for kind in ("IMMEDIATE", "EXCLUSIVE"):
+            with self.subTest(kind):
+                writer = sqlite3.connect(root / "state.sqlite3", isolation_level=None)
+                self.addCleanup(writer.close)
+                writer.execute("BEGIN " + kind)
+                try:
+                    self.note("busy-" + kind)  # No other hook of this session follows.
+                finally:
+                    writer.execute("ROLLBACK")
+                self.assertEqual(capture.sweep(now=later), 1)
+
+    def test_a_note_stays_until_the_table_has_it_and_never_replaces_a_record(self):
+        import sqlite3
+        root = capture._root("project:my-repo")
+        self.note("kept")
+        waiting = lambda: [p.stem for p in (root / capture.NOTES).iterdir()]
+        source = capture.source_id("claude", "kept")
+        state = capture.HostState(root)
+        self.addCleanup(state.close)
+        writer = sqlite3.connect(root / "state.sqlite3", isolation_level=None)
+        self.addCleanup(writer.close)
+        writer.execute("BEGIN IMMEDIATE")
+        with self.assertRaises(sqlite3.OperationalError), state.locked():
+            pass
+        self.assertEqual(waiting(), [source])
+        writer.execute("ROLLBACK")
+        with state.locked():
+            record = state.get(source)
+            self.assertEqual(record["session_id"], "kept")
+            state.save(source, dict(record, final=True))
+        self.assertEqual(waiting(), [])
+        self.note("kept")  # A resumed session is noted again.
+        with state.locked():
+            self.assertTrue(state.get(source)["final"])
+
+    def test_no_unfinished_session_is_lost_to_the_row_limit(self):
+        root = capture._root("project:my-repo")
+        self.note("first")
+        note = next((root / capture.NOTES).iterdir())
+        record = json.loads(note.read_text())
+        state = capture.HostState(root)
+        self.addCleanup(state.close)
+        def rows():
+            return {source for source, in state.db.execute("SELECT source FROM boundaries")}
+        with state.locked():  # The oldest rows: a finished one and one not used for long.
+            state.save("finished", dict(record, final=True))
+            state.save("unused", dict(record, updated=time.time() - 40 * 86400))
+        noted = {f"{number:04}" for number in range(1100)}
+        for name in noted:
+            (note.parent / f"{name}.json").write_text(json.dumps(record))
+        with state.locked():
+            self.assertEqual(rows(), noted | {note.stem, "unused"})
+            state.save("live", record)  # Nor does a session's own capture push one out.
+            self.assertEqual(rows(), noted | {note.stem, "unused", "live"})
+        self.assertEqual(list(note.parent.iterdir()), [])
+        with state.locked():  # Closed sessions make room, down to the limit.
+            for name in noted | {note.stem, "unused"}:
+                state.save(name, dict(record, final=True))
+            state.save("last", record)
+            self.assertLessEqual({"live", "last"}, rows())
+            self.assertEqual(len(rows() - {"live"}), 1024)
+
+    def test_unfinished_sessions_have_a_limit_and_the_longest_unused_goes_first(self):
+        root = capture._root("project:my-repo")
+        self.note("first")
+        note = next((root / capture.NOTES).iterdir())
+        record = json.loads(note.read_text())
+        state = capture.HostState(root)
+        self.addCleanup(state.close)
+        rows = lambda: [source for source, in state.db.execute("SELECT source FROM boundaries ORDER BY rowid")]
+        with patch.object(capture, "ROWS", 4), patch.object(capture, "UNFINISHED_ROWS", 8), state.locked():
+            for name in "abcdefg":
+                state.save(name, record)
+            state.save(note.stem, record)
+            state.save("a", record)  # Used again, so "b" is now the longest unused.
+            with patch.object(capture.json, "loads", side_effect=AssertionError("no row is parsed")):
+                state.save("new", record)
+            self.assertEqual(rows(), [*"cdefg", note.stem, "a", "new"])
+        # Taking up notes needs no room for one more: as many as the limit all stay.
+        with state.locked():
+            state.db.execute("DELETE FROM boundaries")
+        with patch.object(capture, "ROWS", 4), patch.object(capture, "UNFINISHED_ROWS", 8):
+            for name in "abcdefgh":
+                (root / capture.NOTES / f"{name}.json").write_text(json.dumps(record))
+            with state.locked():
+                self.assertEqual(sorted(rows()), list("abcdefgh"))
+        # A session that comes back is noted, which is a use too.
+        with state.locked():
+            state.save(note.stem, dict(record, updated=1, progress={"byte_offset": 7}))
+            state.save("last", record)
+        self.note("first")
+        with state.locked():
+            self.assertEqual(rows()[-1], note.stem)
+            kept = state.get(note.stem)
+            self.assertEqual(kept["progress"], {"byte_offset": 7})
+            self.assertGreaterEqual(kept["updated"], record["updated"])
+
+    def test_a_note_that_was_cut_off_is_removed_only_when_it_is_old(self):
+        root = capture._root("project:my-repo")
+        self.note("first")
+        old, new = (root / capture.NOTES / f"{name}.tmp" for name in ("old", "new"))
+        for path in (old, new):
+            path.write_text("{")
+        long_ago = time.time() - capture.NOTE_SECONDS - 60
+        os.utime(old, (long_ago, long_ago))
+        self.assertEqual(capture.sweep(), 0)
+        self.assertEqual(list((root / capture.NOTES).iterdir()), [new])
+
+    def test_a_slow_checkpoint_does_not_hold_back_the_briefing_and_is_finished_before_exit(self):
+        import io
+        import memory_session_hook
+        printed, finished, stdout = threading.Event(), [], io.StringIO()
+        def slow(*_):
+            finished.append(printed.wait(10))
+        def emitted(payload, text):
+            printed.set()
+            return text
+        payload = {"cwd": str(self.repo), "session_id": "slow-checkpoint", "hook_event_name": "UserPromptSubmit",
+                   "prompt": "Repair the synthetic parser"}
+        stream = io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode()))
+        with patch.object(memory_session_hook, "ade_session", return_value=False), \
+                patch.object(memory_session_hook, "emit", emitted), patch("host.capture.capture", slow), \
+                patch("sys.stdin", stream), patch("sys.stdout", stdout):
+            memory_session_hook.main("codex")
+        self.assertEqual(finished, [True])
+
     def test_unprovisioned_repository_recalls_global_and_refuses_writes(self):
         self.server.bindings = {"global_user"}
         reply = memory.recall({"query": "x"}, self.repo)
@@ -337,6 +858,165 @@ class MemoryTests(Fixture):
             memory.pack_body({})
         with self.assertRaises(ClientError):
             memory.pack_body({"text": "x", "max_tokens": 0})
+
+
+class HookFixture(Fixture):
+    run_hook, start = MemoryTests.run_hook, MemoryTests.start
+
+
+class UnseenStartTests(HookFixture):
+    """EX-299: standing instructions of a start whose text never came out."""
+    BOTH = ["Standing project:my-repo replaces prior.", "- Synthetic project instruction",
+            "Standing global_user replaces prior.", "- Synthetic global instruction"]
+
+    def setUp(self):
+        super().setUp()
+        self.reset()
+
+    def reset(self, parallel=True):
+        self.server.events, self.server.parallel_automatic = [], parallel
+        self.server.standing = {"project:my-repo": "Synthetic project instruction", "global_user": "Synthetic global instruction"}
+        self.server.digests, self.server.failing = {}, set()
+
+    def shown(self, session, prompt="Now check the other synthetic file", agent="claude"):
+        """The standing lines this prompt prints."""
+        output = self.run_hook(agent, self.start(session, prompt=prompt))
+        text = json.loads(output)["hookSpecificOutput"]["additionalContext"] if output else ""
+        return [line for line in text.split("\n") if line.startswith(("Standing ", "- Synthetic "))]
+
+    def failed_then_shown(self, parallel, agent):
+        for failing in ("project:my-repo", "global_user"):
+            with self.subTest(failing=failing):
+                self.reset(parallel)
+                session = str(uuid.uuid4())
+                self.server.failing = {failing}
+                self.assertEqual(self.run_hook(agent, self.start(session)), "")
+                self.assertEqual(len(self.server.digests), 1 if parallel or failing == "global_user" else 0)
+                self.server.failing = set()
+                self.assertEqual(self.shown(session, "ok", agent), [])  # No standing text comes with this one.
+                self.assertEqual(self.shown(session, agent=agent), self.BOTH)
+                self.assertEqual(self.shown(session, agent=agent), [])
+
+    def test_a_failed_claude_start_is_made_up_for_by_the_next_prompt(self):
+        self.failed_then_shown(True, "claude")
+
+    def test_a_failed_codex_start_is_made_up_for_by_the_next_prompt(self):
+        self.failed_then_shown(True, "codex")
+
+    def test_a_failed_start_is_made_up_for_with_an_older_service(self):
+        self.failed_then_shown(False, "claude")
+
+    def test_an_instruction_withdrawn_with_a_failed_prompt_is_still_revoked(self):
+        session = str(uuid.uuid4())
+        self.assertEqual(self.shown(session, "Repair the synthetic parser"), self.BOTH)
+        self.server.standing["global_user"] = None
+        self.server.failing = {"project:my-repo"}
+        self.assertEqual(self.shown(session), [])  # The notice went out with a failed prompt.
+        self.server.failing = set()
+        self.assertEqual(self.shown(session), [*self.BOTH[:2], "Standing global_user replaces prior."])
+        self.assertEqual(self.shown(session), [])
+
+    def test_a_start_that_ends_before_its_text_is_out_counts_as_not_shown(self):
+        import memory_session_hook
+        session = str(uuid.uuid4())
+        with patch.object(memory_session_hook, "emit", side_effect=RuntimeError("synthetic")):
+            self.assertEqual(self.run_hook("claude", self.start(session)), "")
+        self.assertEqual(self.shown(session), self.BOTH)
+        self.assertEqual(self.shown(session), [])
+
+    def test_the_older_of_two_overlapping_prompts_printed_last_is_corrected(self):
+        import memory_session_hook
+        session, original, inner = str(uuid.uuid4()), memory_session_hook.emit, []
+        def late(payload, text):
+            if not inner:
+                inner.append(None)
+                self.server.standing["global_user"] = "Synthetic newer instruction"
+                inner.append(self.shown(session))
+            return original(payload, text)
+        with patch.object(memory_session_hook, "emit", late):
+            self.assertEqual(self.shown(session, "Repair the synthetic parser"), self.BOTH)
+        newer = [*self.BOTH[:3], "- Synthetic newer instruction"]
+        self.assertEqual(inner[1], newer)
+        self.assertEqual(self.shown(session), newer)
+        self.assertEqual(self.shown(session), [])
+
+    def test_an_undisturbed_session_sends_only_its_own_fingerprints(self):
+        from host import instructions
+        (self.repo / "AGENTS.md").write_text("- A synthetic instruction for this repository.")
+        sent = lambda: [body["params"]["arguments"]["instruction_fingerprints"]
+                        for path, body, _ in self.server.requests if path.endswith("/mcp")]
+        prints = instructions.fingerprints(self.repo)
+        session = str(uuid.uuid4())
+        self.shown(session, "Repair the synthetic parser")
+        self.shown(session)
+        self.assertEqual(sent(), [prints] * 4)
+        self.assertEqual(list((self.home / "state/task-starts").iterdir()), [])
+        # At the service's limit of 512 the added one takes a place.
+        self.server.failing = {"project:my-repo"}
+        self.shown(session)
+        self.server.failing = set()
+        self.server.requests.clear()
+        with patch.object(instructions, "fingerprints", return_value=[f"{n:064x}" for n in range(512)]):
+            self.assertEqual(self.shown(session), self.BOTH)
+        self.assertEqual([len(prints) for prints in sent()], [512, 512])
+        self.assertTrue(all(len(value) == 64 for value in sent()[0]))
+
+    def test_the_marks_of_sessions_that_never_came_back_are_removed_when_old(self):
+        from host import instructions
+        self.server.failing = {"project:my-repo"}
+        root = self.home / "state/task-starts"
+        for session in ("old", "new"):
+            self.shown(session, "Repair the synthetic parser")
+            if session == "old":
+                old, = root.iterdir()
+        new, = set(root.iterdir()) - {old}
+        long_ago = time.time() - instructions.MARK_SECONDS - 60
+        os.utime(old, (long_ago, long_ago))
+        self.server.failing = set()
+        self.assertEqual(self.shown("another", "Repair the synthetic parser"), self.BOTH)
+        self.assertEqual(list(root.iterdir()), [new])
+
+    def test_a_session_that_comes_back_keeps_its_old_mark(self):
+        from host import instructions
+        root = self.home / "state/task-starts"
+        long_ago = time.time() - instructions.MARK_SECONDS - 60
+        def age():
+            for path in root.iterdir():
+                os.utime(path, (long_ago, long_ago))
+        self.server.failing = {"project:my-repo"}
+        self.assertEqual(self.shown("back", "Repair the synthetic parser"), [])
+        self.server.failing = set()
+        age()
+        self.assertEqual(self.shown("back", "ok"), [])  # Shows nothing, but uses the session.
+        self.assertEqual(self.shown("another", "Repair the synthetic parser"), self.BOTH)
+        age()
+        self.assertEqual(self.shown("back"), self.BOTH)
+        self.assertEqual(self.shown("back"), [])
+
+    def test_instructions_are_not_lost_when_no_mark_can_be_made(self):
+        from capture.state import Busy
+        original = memory.remember_receipt
+        for lost in ("project:my-repo", "global_user"):
+            with self.subTest(lost=lost):
+                self.reset()
+                session = str(uuid.uuid4())
+                def busy(scope, *more):
+                    if scope == lost:
+                        raise Busy()
+                    return original(scope, *more)
+                with patch("host.instructions.opened", side_effect=OSError(28, "full")):
+                    with patch.object(memory, "remember_receipt", side_effect=busy):
+                        self.assertEqual(self.shown(session, "Repair the synthetic parser"), [])
+                    self.assertEqual(self.shown(session), self.BOTH)
+                    # Without a mark they come once more, and never with every prompt.
+                    self.assertEqual([self.shown(session) for _ in range(3)], [self.BOTH, [], []])
+                self.assertEqual(self.shown(session), [])
+
+    def test_lookups_do_not_overlap_when_a_failed_start_could_not_be_noticed(self):
+        with patch("host.instructions.opened", side_effect=OSError(28, "full")), \
+                patch.object(memory, "recall", wraps=memory.recall) as recall:
+            self.assertEqual(self.shown(str(uuid.uuid4()), "Repair the synthetic parser"), self.BOTH)
+        self.assertFalse(recall.call_args.kwargs["confirms"])
 
 
 class CaptureTests(Fixture):

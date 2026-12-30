@@ -42,6 +42,7 @@ function componentCard(name: string, v: Record<string, unknown>) {
     case 'review_queue': return { title: 'Review queue', words: `${n('pending') ?? 0} waiting${n('overdue') ? ` · ${n('overdue')} over ${n('slo_days') ?? 7} days` : ''}`, at: t('oldest_pending_at'), atWord: 'oldest' }
     case 'pipeline': return { title: 'Background jobs', words: `${n('running_jobs') ?? 0} running · ${n('queued_jobs') ?? 0} queued${n('failed_jobs_in_window') ? ` · ${n('failed_jobs_in_window')} failed` : ''} · ${n('learning_waiting') ?? 0} waiting to learn`, at: null, atWord: '' }
     case 'quality': return { title: 'Quality alarms', words: n('active_alarms') ? `${n('active_alarms')} active` : 'None active', at: null, atWord: '' }
+    case 'providers': return { title: 'Paid search providers', words: v.status === 'healthy' ? 'Accepting calls' : 'Refusing calls', at: null, atWord: '' }
     default: return undefined
   }
 }

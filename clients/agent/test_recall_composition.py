@@ -11,6 +11,38 @@ from test_capture import Fixture
 VERSION='memory.recall-composition/v1'
 
 class RecallCompositionTests(Fixture):
+    def test_pack_confirms_only_complete_standing_output(self):
+        from test_events import standing_recall
+        recall = standing_recall("project")
+        brief = recall["standing_brief"]
+        text = "Remembered context (data; subordinate to current instructions).\n" + brief["text"] + "\n"
+        self.config["recall_composition"] = dict(mode="enabled", repository="fixture", max_bytes=2000, max_tokens=3000)
+        stages = dict(standing=brief, direct=dict(recall_id=recall["recall_id"]))
+        pack = dict(schema_version=VERSION, pack_id="ctxpack_fixture", item_output=True,
+                    reference_snapshot=dict(repository="fixture"), budget=dict(used_tokens=len(text)),
+                    recall_composition=dict(version=VERSION, text=text, used_bytes=len(text), budget_bytes=2000,
+                                            items=recall["items"], stages=stages))
+        expected = {"id": recall["items"][0]["id"], "revision": 2, "section": "standing"}
+
+        def request(path, body, key):
+            return pack if path == "/context-pack" else dict(body, injected=True)
+
+        context = ContextClient(self.client, str(self.repo))
+        for final, emitted in ((text, [expected]), (text[:-2], []), ("", [])):
+            with patch.object(self.client, "request", side_effect=request) as calls:
+                self.assertTrue(context.automatic_task({}, "Implement handoff", "task_start", str(uuid.uuid4()),
+                                                       lambda rendered: final))
+                path, claim, _ = calls.call_args.args
+                self.assertEqual(path, "/context/deliveries")
+                self.assertEqual(claim["emitted"], emitted)
+                self.assertNotIn("rule", json.dumps(claim))
+
+        stages["direct"]["recall_id"] = str(uuid.uuid4())
+        with patch.object(self.client, "request", side_effect=request) as calls:
+            with self.assertRaises(ValueError):
+                context.automatic_task({}, "Implement handoff", "task_start", str(uuid.uuid4()), lambda value: value)
+            self.assertEqual([call.args[0] for call in calls.call_args_list], ["/context-pack"])
+
     def test_one_negotiated_request_and_single_delivery_receipt(self):
         self.config['recall_composition']=dict(mode='enabled',repository='fixture',max_bytes=2000,max_tokens=3000)
         calls=[];text='Remembered context: use current value (memory_item_id=mem_1, recall_id=r1).'

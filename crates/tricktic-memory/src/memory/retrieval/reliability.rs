@@ -2,6 +2,9 @@
 //! only a delivered receipt can establish a non-empty injection.
 use super::*;
 use memory_protocol::Uuid;
+/// How long a finished lookup may wait to record its outcome. Tests read that
+/// record back, so on a busy host they must not lose it.
+const OBSERVE_END: Duration = Duration::from_millis(if cfg!(test) { 30_000 } else { 100 });
 impl Retrieval {
     pub(super) async fn observe_start(
         &self,
@@ -47,7 +50,7 @@ impl Retrieval {
         };
         // Observability must never discard a delivered lookup. An interrupted
         // write remains pending and is counted as expired, never as success.
-        let _ = tokio::time::timeout(Duration::from_millis(100),
+        let _ = tokio::time::timeout(OBSERVE_END,
             sqlx::query("UPDATE memory_recall_observations SET outcome=$2,failure_class=$3,finished_at=clock_timestamp(),timing=$4 WHERE id=$1")
                 .bind(id).bind(outcome).bind(class).bind(timing).execute(self.store.context().pool())).await;
     }

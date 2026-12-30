@@ -32,7 +32,7 @@ async fn paraphrase_survives_distractor_shortlist_and_receipt() {
         selector.configure(&f.scope, &f.fence, 0, config).await.unwrap();
         let on = f.retrieval.recall(&f.scope, &f.fence, q, true).await.unwrap();
         let seen = recorded.seen.lock().unwrap().clone();
-        assert!(seen.contains(&"target-caveat".into()), "{name}: {seen:?}");
+        assert!(seen.contains(&"target-caveat".into()), "{name}: {seen:?} {}", on["jev_selector"]);
         assert_eq!(seen.len(), 8);
         assert!(!seen.contains(&"foreign".into()));
         let delivered = on["memory_item_ids"].as_array().unwrap();

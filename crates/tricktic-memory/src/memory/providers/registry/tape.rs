@@ -200,6 +200,7 @@ fn replayed(answer: &Value) -> Option<Reply> {
     Some(Reply {
         value: answer.get("value")?.clone(),
         observed_model: answer.get("observed_model")?.as_str()?.to_owned(),
+        billed_tokens: None,
         observed_revision: answer.get("observed_revision")?.as_str()?.to_owned(),
         // Nothing was sent: the provider billed nothing for a replayed answer.
         cost: Cost::Observed { microusd: 0 },
@@ -250,6 +251,7 @@ mod tests {
         Reply {
             value: json!({"scores":[{"id":"a","score":score}]}),
             observed_model: "m".into(),
+            billed_tokens: None,
             observed_revision: "r".into(),
             cost: Cost::Observed { microusd: 7 },
         }

@@ -241,7 +241,8 @@ async fn quality_schedule_is_opt_in_and_scorecard_does_not_invent_history() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|v| v["code"] == "retrieval_no_data" && v["active"] == true));
+        .any(|v| v["code"] == "retrieval_no_data" && v["active"] == false));
+    assert_eq!(status["retrieval_sample"], "no_cases");
     let card = quality.scorecard(&f.scope, &f.fence, 30).await.unwrap();
     assert!(card["today"]["scores"]["overall"].is_null());
     assert!(card["series"].as_array().unwrap().is_empty());
@@ -554,7 +555,7 @@ async fn grader_samples_are_blinded_owner_only_and_reviews_preserve_labels() {
     for n in 0..24 {
         let receipt = Uuid::new_v4();
         let signal = ["positive", "negative", "mixed"][n % 3];
-        sqlx::query("INSERT INTO memory_retrieval_receipts(id,binding_id,actor_id,purpose,source_revision,selection,learning_allowed,hook,query_text,session_id) VALUES($1,$2,$3,'recall',1,$4,true,true,'Repair database backup',$5)")
+        sqlx::query("INSERT INTO memory_retrieval_receipts(id,binding_id,actor_id,purpose,source_revision,selection,learning_allowed,hook,confirmed_at,emitted_positions,query_text,session_id) VALUES($1,$2,$3,'recall',1,$4,true,true,now(),ARRAY[1],'Repair database backup',$5)")
             .bind(receipt).bind(f.scope.binding_id).bind(f.scope.actor_id).bind(json!([{"id":f.record.id,"revision":f.record.revision}])).bind(session).execute(&f.pool).await.unwrap();
         sqlx::query("INSERT INTO memory_feedback(id,binding_id,tenant_id,receipt_id,item_id,item_revision,source,signal,score,actor_id,handoff_id) VALUES($1,$2,$3,$4,$5,$6,'judged.v1',$7,0,$8,$9)")
             .bind(Uuid::new_v4()).bind(f.scope.binding_id).bind(f.scope.tenant_id).bind(receipt).bind(&f.record.id).bind(f.record.revision).bind(signal).bind(f.scope.actor_id).bind(handoff).execute(&f.pool).await.unwrap();

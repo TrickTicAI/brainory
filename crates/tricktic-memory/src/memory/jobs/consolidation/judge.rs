@@ -382,9 +382,7 @@ impl registry::Handler for Judge {
                         && formation::compatible(&c.proposal.record, &target)
                         && crate::memory::quality::criteria::memory_duplicate_identifiers_match(&c.proposal.record.content, &target.content)
                         && formation::eligible(&c.proposal.record, &c.proposal.sources) => {
-                        let parents = [c.proposal.record.lineage_parents.clone(), vec![c.proposal.record.lineage_id]].concat();
-                        formation::reinforce(tx, r, &target, &c.proposal.sources, &parents).await?;
-                        write::finish(tx, r, &c, "merged", Some(&target.id), json!({"policy":settle::POLICY,"job_id":job,"correction":vote,"reason":"equivalent_evidence_retained","target":target.id,"terminal":true})).await?;
+                        merge(tx, r, &c, &target, json!({"policy":settle::POLICY,"job_id":job,"correction":vote,"reason":"equivalent_evidence_retained","target":target.id,"terminal":true})).await?;
                     }
                     Some(target) if c.proposal.target.is_some()
                         && formation::eligible(&c.proposal.record, &c.proposal.sources)
@@ -422,13 +420,16 @@ impl registry::Handler for Judge {
                 // A compared memory that changed since is compared again.
                 let target = write::current_target(tx, r, &t).await?.filter(|target| json!(target) == json!(observed)).ok_or(jobs::Error::Conflict)?;
                 let check = json!({"policy":conflict::POLICY,"outcome":"replaced","target":t});
-                if conflict::replaceable(&c.proposal.record, &target)
+                // EX-290: a successor that cannot carry every source would fail
+                // the same way after each new vote.
+                let fits = write::successor_fits(tx, r, &c, &target).await?;
+                if fits && conflict::replaceable(&c.proposal.record, &target)
                     && formation::eligible(&c.proposal.record, &c.proposal.sources) {
                     write::replace(tx, r, &c, &target, json!({"policy":settle::POLICY,"gate":AGENT_WRITE_POLICY,"job_id":job,"correction":vote,"conflict_check":check})).await?;
                 } else if let Some(check) = conflict::load(tx, r, &c).await? {
-                    save_cleared(tx, r, &c, &check, job, json!({"outcome":"not_replaceable","votes":[vote]})).await?;
+                    save_cleared(tx, r, &c, &check, job, json!({"outcome":if fits {"not_replaceable"} else {"source_limit"},"votes":[vote]})).await?;
                 } else {
-                    write::finish(tx, r, &c, "rejected", None, json!({"policy":settle::POLICY,"job_id":job,"correction":vote,"reason":"judge_rejected","terminal":true})).await?
+                    write::finish(tx, r, &c, "rejected", None, json!({"policy":settle::POLICY,"job_id":job,"correction":vote,"reason":if fits {"judge_rejected"} else {"correction_source_limit"},"target":target.id,"terminal":true})).await?
                 }
             }
             Some("quality") => {
@@ -461,9 +462,7 @@ impl registry::Handler for Judge {
                             .filter(|item| formation::exact(&c.proposal.record, item)),
                     };
                     if let Some(target) = duplicate {
-                        let parents = [c.proposal.record.lineage_parents.clone(), vec![c.proposal.record.lineage_id]].concat();
-                        formation::reinforce(tx, r, &target, &c.proposal.sources, &parents).await?;
-                        write::finish(tx, r, &c, "merged", Some(&target.id), json!({"policy":settle::POLICY,"job_id":job,"quality":quality,"reason":"duplicate_of_live_memory","target":target.id,"terminal":true})).await?;
+                        merge(tx, r, &c, &target, json!({"policy":settle::POLICY,"job_id":job,"quality":quality,"reason":"duplicate_of_live_memory","target":target.id,"terminal":true})).await?;
                     } else {
                         // The vote travels with the published memory as its evidence.
                         let mut judged = c.clone();
@@ -500,6 +499,33 @@ pub(in crate::memory) async fn save_unchecked(
         Err(e) => return Err(e),
     };
     save_if_conflict_check(tx, r, &c, &Value::Null, reason).await
+}
+
+/// A live memory already says this: keep the proposal's sources on it, or, when
+/// it has no room for them, settle the proposal without claiming they were
+/// attached (EX-290). That rejection keeps the whole proposal.
+async fn merge(
+    tx: &mut Transaction<'static, Postgres>,
+    r: &Reference,
+    c: &Candidate,
+    target: &Record,
+    mut evidence: Value,
+) -> jobs::Result<()> {
+    let parents = [
+        c.proposal.record.lineage_parents.clone(),
+        vec![c.proposal.record.lineage_id],
+    ]
+    .concat();
+    match formation::reinforce(tx, r, target, &c.proposal.sources, &parents).await? {
+        formation::Reinforced::Attached => {
+            write::finish(tx, r, c, "merged", Some(&target.id), evidence).await
+        }
+        formation::Reinforced::SourceLimit => {
+            evidence["reason"] = json!(formation::SOURCE_LIMIT);
+            evidence["source_attached"] = json!(false);
+            write::finish(tx, r, c, "rejected", None, evidence).await
+        }
+    }
 }
 
 fn declined_but_kept(c: &Candidate, relationship: &str) -> bool {

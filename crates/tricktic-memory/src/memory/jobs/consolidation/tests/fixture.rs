@@ -117,6 +117,7 @@ impl adapters::Adapter for Fake {
             return Ok(adapters::Reply {
                 value: json!({"output":crate::memory::providers::generation::fake_output(input)}),
                 observed_model: m.model.clone(),
+                billed_tokens: None,
                 observed_revision: m.model_revision.clone(),
                 cost: Cost::Observed { microusd: 1 },
             });
@@ -208,6 +209,7 @@ impl adapters::Adapter for Fake {
             return Ok(adapters::Reply {
                 value: json!({"space":m.space,"vectors":[values]}),
                 observed_model: m.model.clone(),
+                billed_tokens: None,
                 observed_revision: m.model_revision.clone(),
                 cost: Cost::Observed { microusd: 1 },
             });
@@ -276,6 +278,7 @@ impl adapters::Adapter for Fake {
         Ok(adapters::Reply {
             value: json!({"output":output}),
             observed_model: m.model.clone(),
+            billed_tokens: None,
             observed_revision: m.model_revision.clone(),
             cost: Cost::Observed { microusd: 1 },
         })

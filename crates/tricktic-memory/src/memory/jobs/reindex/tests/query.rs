@@ -342,7 +342,10 @@ async fn query_cache_reuses_only_current_authorized_space_and_never_failed_calls
         .query_embedding(&r, &space, query)
         .await
         .unwrap();
-    assert_eq!(f.fake.calls.load(Ordering::SeqCst), before + 2);
+    // EX-298: the vector depends on the text and the model, so a new settings
+    // revision that still allows the call may use it. Each lookup is admitted
+    // under its own current settings first, as the refusals here show.
+    assert_eq!(f.fake.calls.load(Ordering::SeqCst), before + 1);
     f.fake.behavior.store(2, Ordering::SeqCst);
     for _ in 0..2 {
         assert_eq!(
@@ -355,7 +358,7 @@ async fn query_cache_reuses_only_current_authorized_space_and_never_failed_calls
     }
     assert_eq!(
         f.fake.calls.load(Ordering::SeqCst),
-        before + 4,
+        before + 3,
         "uncertain calls are never retried or cached"
     );
     sqlx::query("UPDATE memory_retrieval_config SET cloud_allowed=false WHERE binding_id=$1")
@@ -368,7 +371,7 @@ async fn query_cache_reuses_only_current_authorized_space_and_never_failed_calls
         .query_embedding(&r, &space, query)
         .await
         .is_err());
-    assert_eq!(f.fake.calls.load(Ordering::SeqCst), before + 4);
+    assert_eq!(f.fake.calls.load(Ordering::SeqCst), before + 3);
 }
 
 #[tokio::test]

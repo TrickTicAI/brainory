@@ -126,10 +126,20 @@ impl Providers {
         model: &Model,
         sensitivities: &[String],
     ) -> Result<u8> {
+        Ok(self.embedding_account(a, model, sensitivities).await?.0)
+    }
+    /// The same admission, with the identity of the account key it found.
+    pub(in crate::memory::providers) async fn embedding_account(
+        &self,
+        a: &mut Access,
+        model: &Model,
+        sensitivities: &[String],
+    ) -> Result<(u8, (Uuid, i64))> {
         let mut attempts = 3;
-        for id in [a.scope.tenant_id, a.scope.binding_id] {
-            let value: Value = sqlx::query_scalar("SELECT policy FROM memory_provider_policies WHERE tenant_id=$1 AND scope_id=$2 FOR SHARE")
-                .bind(a.scope.tenant_id).bind(id).fetch_optional(&mut *a.tx).await?.ok_or(Error::Denied)?;
+        let ids = [a.scope.tenant_id, a.scope.binding_id];
+        for (_, _, value) in
+            super::super::policy::shared(&mut a.tx, a.scope.tenant_id, &ids).await?
+        {
             let p: Policy = serde_json::from_value(value)?;
             super::super::policy::validate(&p)?;
             if !super::super::policy::allows(&p, model, sensitivities) {
@@ -139,13 +149,11 @@ impl Providers {
             // zero limits. A preflight must not silently refuse the call here.
             attempts = attempts.min(p.limits.max_attempts);
         }
-        if !self
-            .account_live(&mut a.tx, a.scope.tenant_id, model)
+        let key = self
+            .account_key(&mut a.tx, a.scope.tenant_id, model)
             .await?
-        {
-            return Err(Error::NotFound);
-        }
-        Ok(attempts)
+            .ok_or(Error::NotFound)?;
+        Ok((attempts, key))
     }
 }
 pub(super) fn response(model: &Model, input: &Value, value: &Value) -> Result<()> {

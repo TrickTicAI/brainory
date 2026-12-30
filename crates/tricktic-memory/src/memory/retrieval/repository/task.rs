@@ -2,6 +2,12 @@
 //! Recheck source controls before publishing. Slow or unavailable reads are optional.
 use super::*;
 
+/// Passages for a task start, not yet admitted, and the projects they may be from.
+pub(in crate::memory::retrieval) struct TaskPassages {
+    pub(in crate::memory::retrieval) rows: Vec<Value>,
+    pub(in crate::memory::retrieval) sources: Vec<Source>,
+}
+
 impl Retrieval {
     pub(in crate::memory::retrieval) async fn task_passages(
         &self,
@@ -10,7 +16,7 @@ impl Retrieval {
         q: &Recall,
         hook: bool,
         purpose: Purpose,
-    ) -> Option<Vec<Value>> {
+    ) -> Option<TaskPassages> {
         if automatic::trigger(q, hook) != Some("task_boundary") {
             return None;
         }
@@ -33,8 +39,8 @@ impl Retrieval {
             }
         }
         let mut access = self.gate(scope, fence).await.ok()?;
-        let mut allowed = permitted_repos(&mut access, scope).await.ok()?;
-        if allowed.is_empty() {
+        let mut sources = permitted_sources(&mut access, scope).await.ok()?;
+        if sources.is_empty() {
             return None;
         }
         let votes = history::for_task(&mut access.tx, scope, &query)
@@ -42,25 +48,27 @@ impl Retrieval {
             .ok()?;
         access.commit().await.ok()?;
         if scope.scope_type == "global_user" {
-            allowed.retain(|r| Some(r.as_str()) != current);
+            sources.retain(|s| Some(s.repo.as_str()) != current);
         }
+        let allowed: Vec<String> = sources.iter().map(|s| s.repo.clone()).collect();
         let hits = read_library(&path, scope, &query, None, &allowed, &votes)
             .await
             .ok()??;
-        Some(displayed(hits))
+        Some(TaskPassages {
+            rows: displayed(hits),
+            sources,
+        })
     }
 
     pub(in crate::memory::retrieval) async fn admit_task_passages(
         &self,
         scope: &Scope,
         fence: &Fence,
-        mut rows: Vec<Value>,
+        found: TaskPassages,
     ) -> Option<Vec<Value>> {
-        let mut access = self.gate(scope, fence).await.ok()?;
-        let permitted = permitted_repos(&mut access, scope).await.ok()?;
-        rows.retain(|r| permitted.iter().any(|name| r["repo"] == *name));
-        access.commit().await.ok()?;
-        Some(rows)
+        self.admitted(scope, fence, found.rows, &found.sources, &TASK_WAITS)
+            .await
+            .ok()
     }
 }
 
@@ -105,9 +113,10 @@ pub(in crate::memory) async fn current_project_revision(a: &mut Access, revision
     let Some(path) = location(&scope, &a.fence, &Recall::default(), false, Purpose::Recall) else {
         return false;
     };
-    if !permitted_repos(a, &scope)
+    let own = [scope.binding_id];
+    if !hold_sources(a, &scope, &own)
         .await
-        .is_ok_and(|r| r.contains(&scope.upstream_project_id))
+        .is_ok_and(|(held, _)| held == own)
     {
         return false;
     }

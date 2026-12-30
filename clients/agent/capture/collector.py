@@ -43,24 +43,103 @@ def workspace(config, cwd, verify_revision=True):
     return entry
 
 
-def transcript(payload, agent, config):
-    path=payload.get("transcript_path")
-    if not path and agent=="codex":
-        session=payload.get("session_id","")
-        uuid.UUID(session)  # no glob/path metacharacters accepted
-        home=Path(os.environ.get("CODEX_HOME",str(Path.home()/".codex")))
-        matches=list((home/"sessions").glob(f"*/*/*/*{session}.jsonl"))[:2]
-        if len(matches)!=1:
+RECLAIM = ("recovered", "remote-session-reclaim")
+
+
+def codex_identity(path, info, session):
+    """Only a top-level rollout for this exact thread may feed its cursor."""
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            if not os.path.samestat(info, os.fstat(f.fileno())):
+                return False
+            header = json.loads(f.readline(1024 * 1024))
+        meta = header.get("payload") if isinstance(header, dict) else None
+        if not isinstance(meta, dict) or header.get("type") != "session_meta" or meta.get("id") != session:
+            return False
+        source = meta.get("source")
+        return source != "subagent" and not (isinstance(source, dict) and "subagent" in source)
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
+def durable_codex_rollout(session, recorded=None, home=None, roots=None):
+    """EX-270: the durable copy of a Codex rollout the ADE moved.
+
+    The ADE runs Codex with a per-session CODEX_HOME and, at teardown, copies
+    its rollouts into the owner's own sessions directory, either at the same
+    relative path, under recovered/remote-session-reclaim/, or under
+    recovered/remote-session-reclaim/<ADE session>/, and deletes the runtime
+    home. A capture that looked only at the recorded path lost the session
+    (120 of 366 ended top-level Codex sessions on one host in a week).
+    Returns the largest matching regular file this user owns, or None."""
+    session = str(uuid.UUID(str(session)))
+    root = Path(home or Path.home() / ".codex") / "sessions"
+    if home is None and not root.resolve().is_relative_to(Path.home().resolve()):
+        return None
+    suffix = f"{session}.jsonl"
+    candidates = []
+    if recorded:
+        parts = Path(recorded).parts
+        if "sessions" in parts[:-1]:
+            at = len(parts) - 1 - parts[::-1].index("sessions")
+            relative = parts[at + 1:]
+            if relative and ".." not in relative and relative[-1].endswith(suffix):
+                candidates += [root.joinpath(*relative), root.joinpath(*RECLAIM, *relative)]
+                if at > 1 and parts[at - 1] != "..":
+                    candidates.append(root.joinpath(*RECLAIM, parts[at - 1], *relative))
+    else:
+        for pattern in ("*/*/*/", "/".join(RECLAIM) + "/*/*/*/", "/".join(RECLAIM) + "/*/*/*/*/"):
+            candidates += root.glob(pattern + "*" + suffix)
+    best = None
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve(strict=True)
+            if resolved != root.resolve().joinpath(candidate.relative_to(root)):
+                continue  # Neither the leaf nor any directory below sessions may be a link.
+            if roots is not None and not any(resolved.is_relative_to(Path(r).resolve()) for r in roots):
+                continue
+            info = candidate.stat()
+        except (OSError, RuntimeError):
+            continue
+        if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and (best is None or info.st_size > best[1]) and codex_identity(candidate, info, session)):
+            best = (candidate, info.st_size)
+    return best[0] if best else None
+
+
+def codex_path(payload, roots=None):
+    path = payload.get("transcript_path")
+    if path and not isinstance(path, str):
+        raise ClientError("source_unavailable")
+    if path and Path(path).exists():
+        return path
+    session = str(uuid.UUID(str(payload.get("session_id", ""))))
+    home = Path(os.environ.get("CODEX_HOME", str(Path.home()/".codex")))
+    if not path and home != Path.home()/".codex":
+        matches = list((home/"sessions").glob(f"*/*/*/*{session}.jsonl"))
+        if len(matches) == 1:
+            return str(matches[0])
+        if matches:
             raise ClientError("source_unavailable")
-        path=str(matches[0])
+    moved = durable_codex_rollout(session, path, roots=roots)
+    if moved is None:
+        raise ClientError("source_unavailable")
+    return str(moved)
+
+
+def transcript(payload, agent, config):
+    path = codex_path(payload, config.get("transcript_roots", [])) if agent == "codex" else payload.get("transcript_path")
     if not isinstance(path,str):
         raise ClientError("source_unavailable")
     raw=Path(path)
     p=raw.resolve(strict=True)
-    if raw.is_symlink() or not any(p.is_relative_to(Path(r).resolve(strict=True)) for r in config.get("transcript_roots",[])):
+    if raw.is_symlink() or not any(p.is_relative_to(Path(r).resolve()) for r in config.get("transcript_roots",[])):
         raise ClientError("source_denied")
     st=p.stat()
     if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid():
+        raise ClientError("source_denied")
+    session = payload.get("session_id", "")
+    if agent == "codex" and (p.name.startswith("rollout-") or len(session) == 36) and not codex_identity(p, st, session):
         raise ClientError("source_denied")
     return p,st
 

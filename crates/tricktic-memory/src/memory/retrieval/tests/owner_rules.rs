@@ -4,7 +4,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-fn space() -> ModelSpace {
+pub(super) fn space() -> ModelSpace {
     ModelSpace {
         model: "fixture".into(),
         revision: "rules".into(),
@@ -30,8 +30,8 @@ fn direction(text: &str) -> Vec<f64> {
     }
 }
 
-struct Model {
-    rerank_fails: AtomicBool,
+pub(super) struct Model {
+    pub(super) rerank_fails: AtomicBool,
 }
 #[async_trait::async_trait]
 impl provider::Provider for Model {
@@ -74,6 +74,13 @@ const RULES: [(&str, &str); 4] = [
 ];
 
 async fn global(model: Arc<Model>) -> (Fixture, Vec<Record>) {
+    global_with_rules(model, &RULES).await
+}
+
+pub(super) async fn global_with_rules(
+    model: Arc<Model>,
+    rules: &[(&str, &str)],
+) -> (Fixture, Vec<Record>) {
     let mut g = empty_fixture().await;
     g.scope = Scope {
         scope_type: "global_user".into(),
@@ -85,7 +92,7 @@ async fn global(model: Arc<Model>) -> (Fixture, Vec<Record>) {
         .bind(g.scope.binding_id).execute(&g.pool).await.unwrap();
     let mut records = vec![];
     let mut items = vec![];
-    for (n, (title, _)) in RULES.iter().enumerate() {
+    for (n, (title, _)) in rules.iter().enumerate() {
         let mut r = g.record.clone();
         r.id = format!("mem_rule_{n}");
         r.lineage_id = Uuid::new_v4();
@@ -118,7 +125,7 @@ async fn global(model: Arc<Model>) -> (Fixture, Vec<Record>) {
         sqlx::query("INSERT INTO memory_rule_themes(binding_id,name,description,position) VALUES($1,$2,$3,$4)")
             .bind(g.scope.binding_id).bind(name).bind(description).bind(position as i32).execute(&g.pool).await.unwrap();
     }
-    for (r, (_, theme)) in records.iter().zip(RULES) {
+    for (r, (_, theme)) in records.iter().zip(rules.iter().copied()) {
         sqlx::query("INSERT INTO memory_rule_tags(tenant_id,binding_id,lineage_id,item_revision,themes,source) VALUES($1,$2,$3,$4,$5,'backfill')")
             .bind(g.scope.tenant_id).bind(g.scope.binding_id).bind(r.lineage_id).bind(r.revision).bind(vec![theme])
             .execute(&g.pool).await.unwrap();
@@ -127,7 +134,7 @@ async fn global(model: Arc<Model>) -> (Fixture, Vec<Record>) {
     (g, records)
 }
 
-fn start(task: &str) -> Recall {
+pub(super) fn start(task: &str) -> Recall {
     Recall {
         query: task.into(),
         automatic: true,
@@ -237,19 +244,27 @@ async fn owner_rules_reach_a_task_start_by_theme_and_nothing_unranked() {
     );
     assert_eq!(unrelated["rules_brief"]["text"], "");
 
-    // EX-203: a failed reranker still delivers the closest rules of the
+    // EX-203: a failed reranker still delivers lexical matches in the
     // task's themes, never more than FALLBACK_RULES, never unrelated ones.
     model.rerank_fails.store(true, Ordering::SeqCst);
     let failed = g
         .retrieval
-        .recall(&g.scope, &g.fence, start("Rebase the git branch"), true)
+        .recall(
+            &g.scope,
+            &g.fence,
+            start("Rebase the git worktree task"),
+            true,
+        )
         .await
         .unwrap();
     let brief = &failed["rules_brief"];
-    assert_eq!(brief["fallback"], "closeness", "{brief}");
-    assert_eq!(brief["floor"], rules::FALLBACK_CLOSENESS, "{brief}");
+    assert_eq!(brief["fallback"], "lexical", "{brief}");
+    assert_eq!(brief["floor"], rules::LEXICAL_FLOOR, "{brief}");
     let shown = brief["items"].as_array().unwrap();
-    assert!(shown.len() <= rules::FALLBACK_RULES, "{brief}");
+    assert!(
+        !shown.is_empty() && shown.len() <= rules::FALLBACK_RULES,
+        "{brief}"
+    );
     assert!(
         !brief["text"].as_str().unwrap_or("").contains("English"),
         "{brief}"
@@ -336,4 +351,205 @@ async fn an_agent_fetches_the_rules_of_a_theme_mid_task() {
         .recall(&g.scope, &g.fence, hooked, true)
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn ranked_rules_through_both_final_hooks_and_scoreboard() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let titles: Vec<_> = (0..12)
+        .map(|i| format!("Use git fixture branch number {i}"))
+        .collect();
+    let rules: Vec<_> = titles
+        .iter()
+        .map(|s| (s.as_str(), "Git and worktrees"))
+        .collect();
+    for agent in ["claude", "codex"] {
+        let (g, _) = global_with_rules(
+            Arc::new(Model {
+                rerank_fails: AtomicBool::new(false),
+            }),
+            &rules,
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO memory_rule_settings(binding_id,enabled,max_bytes) VALUES($1,true,8000)",
+        )
+        .bind(g.scope.binding_id)
+        .execute(&g.pool)
+        .await
+        .unwrap();
+        let insight = crate::memory::insight::Insight::new(g.store.clone());
+        for (links, expected, shown) in [(true, 12, 12), (false, 12, 24)] {
+            let event=g.retrieval.event(&g.scope,&g.fence,json!({"action":"begin","automatic":true,"expected_legs":1,"event_id":Uuid::new_v4()})).await.unwrap();
+            let mut q = start("Fix the git worktree cleanup");
+            q.composition = Some(
+                serde_json::from_value(
+                    json!({"event_id":event["event_id"],"ticket":event["ticket"]}),
+                )
+                .unwrap(),
+            );
+            let mut recall = g
+                .retrieval
+                .recall(&g.scope, &g.fence, q, true)
+                .await
+                .unwrap();
+            assert_eq!(recall["rules_brief"]["items"].as_array().unwrap().len(), 12);
+            if links {
+                recall["task_repo_passages"] = json!([{"line":"src/fixture.py:1","score":1}]);
+            }
+            let mut child = Command::new("python3")
+                .args([
+                    "-B",
+                    "-c",
+                    "from test_events import engine_fixture; engine_fixture()",
+                ])
+                .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../clients/agent"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(
+                    &serde_json::to_vec(&json!({
+                        "agent":agent,"event":event,"recall":recall,"expected":expected
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            let claim: Value = serde_json::from_slice(&output.stdout).unwrap();
+            for _ in 0..2 {
+                g.retrieval
+                    .event(&g.scope, &g.fence, claim.clone())
+                    .await
+                    .unwrap();
+            }
+            let board = insight.scoreboard(&g.scope, &g.fence, None).await.unwrap();
+            let evidence = &board["automatic_briefing"];
+            assert_eq!(evidence["sections"]["theme"]["shown"], shown);
+            assert_eq!(
+                evidence["sections"]["theme"]["selected"],
+                if links { 12 } else { 24 }
+            );
+            // The three task selections are the same revisions as rules.
+            // Credit each appearance once, under the heading the hook used.
+            assert_eq!(evidence["sections"]["task"]["shown"], 0);
+            assert_eq!(
+                evidence["sections"]["task"]["selected"],
+                if links { 3 } else { 6 }
+            );
+            assert_eq!(
+                evidence["omitted"],
+                evidence["sections"]["task"]["selected"]
+            );
+            assert_eq!(evidence["unknown_items"], 0);
+            assert_eq!(evidence["helpful"], 0);
+            assert!(board["usefulness"]["usefulness_rate"].is_null());
+        }
+    }
+}
+
+#[tokio::test]
+async fn project_corrections_have_their_own_budget_and_lexical_fallback() {
+    let f = empty_fixture().await;
+    let mut versions = vec![];
+    for n in 0..6 {
+        let mut r = f.record.clone();
+        r.id = format!("mem_correction_{n}");
+        r.lineage_id = Uuid::new_v4();
+        r.tags = json!(["owner-rule", "owner-correction"]);
+        r.metadata = json!({"source":"owner_correction","owner_correction":{"version":1}});
+        r.title = format!("Archive formatting {n}");
+        r.summary = format!("Use the archive layout {n}.");
+        r.content = format!(
+            "{}\n\nPrevious agent action: Tried another layout.",
+            r.summary
+        );
+        r.trust_tier = "derived_trusted".into();
+        r.source_authority = "agent".into();
+        let mut v = version(r);
+        v.sources[0].id = format!("source-correction-{n}");
+        versions.push(v);
+    }
+    import(&f, versions).await.unwrap();
+    let mut q = start("Archive formatting");
+    q.budget.max_items = Some(1);
+    for _ in 0..2 {
+        let reply = f
+            .retrieval
+            .recall(&f.scope, &f.fence, q.clone(), true)
+            .await
+            .unwrap();
+        let brief = &reply["rules_brief"];
+        assert_eq!(brief["fallback"], "lexical", "{reply}");
+        assert!(brief["text"].as_str().unwrap().contains("archive layout"));
+        assert_eq!(
+            brief["items"].as_array().unwrap().len(),
+            rules::FALLBACK_RULES
+        );
+        assert!(reply["items"].as_array().unwrap().len() <= 1);
+    }
+    for query in [
+        start("Archive a poem"),
+        Recall {
+            standing_only: true,
+            ..q.clone()
+        },
+    ] {
+        let reply = f
+            .retrieval
+            .recall(&f.scope, &f.fence, query, true)
+            .await
+            .unwrap();
+        assert_ne!(reply["rules_brief"]["state"], "delivered");
+    }
+    let asked = f
+        .retrieval
+        .recall(
+            &f.scope,
+            &f.fence,
+            Recall {
+                query: "Archive formatting".into(),
+                ..query()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(asked.get("rules_brief").is_none());
+}
+
+#[tokio::test]
+async fn unavailable_embedding_uses_lexical_global_rules_with_no_theme_vector() {
+    let (mut g, _) = global(Arc::new(Model {
+        rerank_fails: AtomicBool::new(true),
+    }))
+    .await;
+    sqlx::query(
+        "INSERT INTO memory_rule_settings(binding_id,enabled,max_bytes) VALUES($1,true,4000)",
+    )
+    .bind(g.scope.binding_id)
+    .execute(&g.pool)
+    .await
+    .unwrap();
+    g.retrieval.provider = None;
+    let found = g
+        .retrieval
+        .recall(&g.scope, &g.fence, start("Worktree per task"), true)
+        .await
+        .unwrap();
+    let brief = &found["rules_brief"];
+    assert_eq!(brief["fallback"], "lexical", "{brief}");
+    assert_eq!(brief["items"], json!([{"id":"mem_rule_0","revision":1}]));
+    let every = g
+        .retrieval
+        .recall(&g.scope, &g.fence, start("Answer in English"), true)
+        .await
+        .unwrap();
+    assert_ne!(every["rules_brief"]["state"], "delivered");
 }

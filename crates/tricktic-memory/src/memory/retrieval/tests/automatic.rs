@@ -164,6 +164,8 @@ async fn automatic_abstains_suppresses_instructions_and_keeps_deliberate_recall(
         .recall(&f.scope, &f.fence, q.clone(), true)
         .await
         .unwrap();
+    sqlx::query("UPDATE memory_retrieval_receipts SET confirmed_at=now(),emitted_positions=ARRAY[1] WHERE id=$1::uuid")
+        .bind(shown["recall_id"].as_str().unwrap()).execute(&f.pool).await.unwrap();
     assert_eq!(shown["items"].as_array().unwrap().len(), 1);
     assert!(shown["items"][0]["recall_id"].is_string());
     assert!(shown["items"][0]["injection_text"]
@@ -222,8 +224,10 @@ async fn automatic_abstains_suppresses_instructions_and_keeps_deliberate_recall(
         .unwrap();
     let stats = &inputs["live_quality"]["daily"]["automatic"];
     assert_eq!(stats["lookups"], 3);
-    assert_eq!(stats["empty_share"], 2.0 / 3.0);
-    assert!((stats["average_items"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-12);
+    assert_eq!(stats["confirmed"], 1);
+    assert_eq!(stats["unknown"], 2);
+    assert_eq!(stats["empty_share"], 0.0);
+    assert_eq!(stats["average_items"], 1.0);
     assert_eq!(stats["global_share"], 0.0);
     assert!(stats["average_bytes"].as_f64().unwrap() > 0.0);
     assert_eq!(inputs["injection_7d"]["injected"], 1);
@@ -482,6 +486,8 @@ async fn feedback_follows_enrolled_client_credential_history_only() {
         .recall(&f.scope, &f.fence, query(), true)
         .await
         .unwrap();
+    sqlx::query("UPDATE memory_retrieval_receipts SET confirmed_at=now(),emitted_positions=ARRAY[1] WHERE id=$1::uuid")
+        .bind(recalled["recall_id"].as_str().unwrap()).execute(&f.pool).await.unwrap();
     let args = json!({"memory_item_id":f.record.id,"recall_id":recalled["recall_id"],"verdict":"not_useful"});
     let old = f.grant;
     sqlx::query("UPDATE memory_facade_grants SET revoked_at=now() WHERE id=$1")

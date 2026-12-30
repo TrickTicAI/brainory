@@ -434,6 +434,12 @@ async fn an_uncalibrated_search_or_ranking_model_cannot_be_selected() {
             m["model_revision"] = json!("rerank-3.other-contract.v1");
             m
         }),
+        ("memory.rerank", {
+            // One model's name never carries the other's revision (EX-310).
+            let mut m = ranking.clone();
+            m["model"] = json!(rerank::OPENROUTER_LITE_MODEL);
+            m
+        }),
     ] {
         let reply = draft(surface, uncalibrated).await;
         assert_eq!(reply.status, 503, "{}", reply.body);
@@ -542,7 +548,11 @@ async fn account_settings_list_the_release_models_for_each_role_through_the_serv
     ];
     for (role, models, account) in [
         (Role::Search, &["voyageai/voyage-4-large"][..], "openrouter"),
-        (Role::Ranking, &["voyageai/rerank-3"][..], "openrouter"),
+        (
+            Role::Ranking,
+            &["voyageai/rerank-3", "voyageai/rerank-3-lite"][..],
+            "openrouter",
+        ),
         (Role::Writer, &subscription[..], "claude-subscription"),
         (Role::Judge, &subscription[..], "claude-subscription"),
     ] {

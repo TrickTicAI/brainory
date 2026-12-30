@@ -25,12 +25,49 @@ RESULT_CHARS = 600
 USER = "Earlier user: "
 ASSISTANT = "Earlier assistant: "
 
+# Remote Session managed_delegation.rs and held_notes.rs. Match a whole
+# notification, including its instructions, before shortening a prompt.
+_UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+_CHILD = re.compile(
+    rf"(?:Its lead {_UUID} has ended or its host is offline, so the question came to you directly\. )?"
+    rf"Managed child {_UUID} asks: "
+)
+_REPLY = re.compile(
+    rf' Use answer_child\(question_id="({_UUID})", answer=\.\.\.\)'
+    r'(?: after obtaining the answer; ask the operator if needed\.'
+    r'|, or escalate_question\(question_id="\1", note=\.\.\.\) to pass it to your parent when you cannot answer it\.)\Z'
+)
+_HELD = "Held notes (information only; no reply needed):\n"
+_NOTE = re.compile(r"- from (?:a session|session [0-9a-f]{8}|.+ \([0-9a-f]{8}\)): .*")
+_HEADER = re.compile(r"# AGENTS\.md instructions for (?:[^\n]+\n+<INSTRUCTIONS>\n|/[^\n]+\Z)")
+
+
+def owner_request(text, *, clipped=False):
+    """Strip only producer wrappers. A quoted example or follow-up stays."""
+    text = text.strip()
+    if _HEADER.match(text):
+        text = text.partition("\n</INSTRUCTIONS>")[2].strip()
+        if text.startswith("<environment_context>"):
+            text = text.partition("</environment_context>")[2].strip()
+    if text.startswith(_HELD):
+        batch, _, rest = text[len(_HELD):].partition("\n\n")
+        # The server may cut the final sender line at 12,000 characters.
+        size = len(_HELD) + len(batch)
+        if clipped and batch.startswith("- from "):
+            return ""  # The cursor may end halfway through a sender or child ID.
+        truncated = size == 12_001 and batch.endswith("…") and batch.startswith("- from ")
+        if truncated or (size <= 12_000 and all(_NOTE.fullmatch(line) for line in batch.split("\n"))):
+            text = rest.strip()
+    if _CHILD.match(text) and (clipped or _REPLY.search(text)):
+        return ""
+    return text
+
 
 def _clean(text):
     if not isinstance(text, str):
         return ""
     text = text.strip()
-    if not text or text.startswith(("<", "[", "# AGENTS.md")):
+    if not text or text.startswith(("<", "[")) or _HEADER.match(text):
         return ""
     clean = redact_secret_spans(text)[0]
     if len(clean.encode()) > MAX_CONVERSATION_BYTES:
@@ -43,18 +80,21 @@ def remember_turn(progress, role, text):
 
     The last assistant text before the next user message is that turn's final
     answer; earlier texts of the same turn are narration between tool calls."""
+    if role == "user" and isinstance(text, str):
+        # Even a generated wake ends the preceding assistant turn.
+        _settle_answer(progress)
+        text = owner_request(text)
     clean = _clean(text)
     if not clean:
         return
     if role == "assistant":
         progress["answer"] = clean
         return
-    _settle_answer(progress)
     turns = progress.setdefault("conversation", [])
-    if turns and turns[-1] == ["user", clean]:
-        return  # Some transcripts record one prompt twice.
-    turns.append(["user", clean])
-    _bound(turns)
+    if not turns or turns[-1] != ["user", clean]:  # Duplicate transcript formats.
+        turns.append(["user", clean])
+        _bound(turns)
+    return clean  # Use the same redacted text for first/last prompt history.
 
 
 def _settle_answer(progress):
@@ -71,10 +111,16 @@ def _bound(turns):
         size -= len(turns.pop(0)[1].encode())
 
 
+def _quote_labels(text):
+    # A quoted transcript in an answer or Result preview cannot create an
+    # owner turn in the saved conversation.
+    return re.sub(r"\n(?=Earlier (?:user|assistant): )", "\n> ", text)
+
+
 def _pieces(label, text, room):
     """A turn as labelled lines of at most `room` bytes, split at line ends
     where possible, so a turn longer than one part continues in the next."""
-    body = text.encode()
+    body = (_quote_labels(text) if label == ASSISTANT else text).encode()
     while body:
         cut = len(body)
         if cut > room:
@@ -123,7 +169,7 @@ def pending_bytes(progress):
 
 def _result(tail):
     clean = _clean(tail)
-    return f"Result: {clean[:RESULT_CHARS]}" if clean else ""
+    return f"Result: {_quote_labels(clean)[:RESULT_CHARS]}" if clean else ""
 
 
 def checkpoint_summary(prompts, tail):

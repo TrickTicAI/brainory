@@ -52,3 +52,7 @@ path = "../../scripts/ops/memory_replay_worker.rs"
 [[example]]
 name = "repo-file-use-replay"
 path = "../../scripts/ops/repo_file_use_replay.rs"
+
+[[example]]
+name = "repo-asked-replay"
+path = "../../scripts/ops/repo_asked_worker.rs"

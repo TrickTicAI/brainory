@@ -82,7 +82,7 @@ def ade_session(payload,agent):
             from native_evidence import withheld
             withheld("causal_ab_holdout")
             return True
-        from automatic_context import boundary_query
+        from automatic_context import boundary_query, settle_task
         prompt, query_source = boundary_query(payload, Path(payload.get("cwd",os.getcwd())).name, agent)
         if not isinstance(prompt,str):
             return True
@@ -100,6 +100,7 @@ def ade_session(payload,agent):
                 if ContextClient(client, payload.get("cwd", os.getcwd())).automatic_task(
                         payload, prompt, query_source, policy.get("session_id"),
                         lambda text: emit(payload, text), recall_policy=recall_policy):
+                    settle_task(payload, True)
                     return True
             except ClientError as error:
                 # The corpus kept changing during compose. Nothing was marked
@@ -156,31 +157,40 @@ def ade_session(payload,agent):
         if text:
             text,_=redact_secret_spans(text)
             emit(payload,text)
+        settle_task(payload, True)
     except BrokenPipeError:
+        from capture.profiles import reset_output
+        reset_output()
         raise
     except ClientError as exc:
+        from capture.profiles import reset_output
+        reset_output()
         from native_evidence import refused
         refused(exc.reason)
     except Exception:
-        pass
+        from capture.profiles import reset_output
+        reset_output()
     return True
 
 def emit(payload,text):
     # EX-199: the owner's task-start layout, off unless switched on. It only
     # reorders or leaves out selected memories and is never longer.
     from host.presentation import present, variant
-    text=present(text,variant())
+    fitted = text
+    text = present(fitted, variant())
     print(json.dumps({"hookSpecificOutput":{"hookEventName":payload.get("hook_event_name","UserPromptSubmit"),
                       "additionalContext":text}}), flush=True)
     from memory_search_hint import delivered
     delivered(payload, text)
     from capture.profiles import acknowledge_output
-    acknowledge_output(text)
+    acknowledge_output(text, fitted=fitted)
+    return text
 
 def main(agent="claude"):
+    from automatic_context import settle_task
     from capture.profiles import reset_output, acknowledge_output
     reset_output()
-    payload = None
+    payload, done = None, False
     if internal_execution():
         return 0
     try:
@@ -191,6 +201,8 @@ def main(agent="claude"):
         if isinstance(payload, dict):
             payload.pop("_search_hint_task", None)
             payload.pop("_search_hint_classified", None)
+            payload.pop("_start_open", None)
+            payload.pop("_boundary", None)
             from native_evidence import start
             start(payload, agent)
         if agent=="claude" and isinstance(payload,dict) and payload.get("hook_event_name")=="SessionStart":
@@ -202,6 +214,8 @@ def main(agent="claude"):
             except (OSError,ValueError):
                 pass
         if not isinstance(payload,dict) or ade_session(payload,agent):
+            if isinstance(payload,dict):
+                settle_task(payload, False)  # Unless the session did: not shown.
             acknowledge_output("")
             from native_evidence import finish
             finish()
@@ -212,23 +226,37 @@ def main(agent="claude"):
             from native_evidence import route
             route("host")
             from host.hook import session
-            text=session(payload,agent)
+            text=session(payload,agent,confirms=True)
             if text:
                 text,_=redact_secret_spans(text)
                 emit(payload,text)
+            done=True
     except BrokenPipeError:
+        reset_output()
         with open(os.devnull,"w") as sink:
             os.dup2(sink.fileno(),sys.stdout.fileno())
     except ClientError as exc:
+        reset_output()
         from native_evidence import refused
         refused(exc.reason)
     except Exception:
-        pass
+        reset_output()
     finally:
         if isinstance(payload, dict) and not payload.get("_search_hint_classified"):
             from memory_search_hint import clear
             clear(payload, agent)
     acknowledge_output("")
+    from host.hook import settle
+    settle()
+    if done:
+        # Last, so that an interrupted hook counts as not shown.
+        try:
+            from host.instructions import shown
+            shown(payload)
+        except (OSError,ClientError):
+            pass
+    if isinstance(payload, dict):
+        settle_task(payload, done)
     from native_evidence import finish
     finish()
     return 0

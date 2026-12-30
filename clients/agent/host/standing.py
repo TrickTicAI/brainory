@@ -9,8 +9,8 @@ RULEBOOK_VERSION = "tricktic.memory.project-rulebook/v1"
 RULEBOOK_CHARS = 3600
 # EX-203: Claude Code shows a hook's text only up to 10,000 characters (above
 # that, a 2,000-character preview and a file path); Codex about 2,500 tokens.
-# Everything a task start shows stays under this, whole lines only.
-HOOK_MAX_CHARS = 9500
+# Keep whole lines strictly below 9,500 characters on both clients.
+HOOK_MAX_CHARS = 9499
 # EX-203: memories admitted by similarity alone while the ranking model gave
 # no scores; at most this many per task start, across both lookups.
 FALLBACK_ITEMS = 2
@@ -62,22 +62,32 @@ def receipts_of(shown):
 
 
 def fit(standing, rules, task, header):
-    """Whole lines within HOOK_MAX_CHARS: first the hint to other themes, then
-    the lowest-ranked rules, then the lowest-ranked task memories go."""
-    rule_head, rule_lines, hint = (rules[0], rules[1:], None) if rules else (None, [], None)
-    if rule_lines and not rule_lines[-1].startswith("- "):
-        hint, rule_lines = rule_lines[-1], rule_lines[:-1]
+    """Keep a whole ranked prefix per scope, including its receipt heading.
+    A crowded start gives each scope's best rule a place before task rows."""
+    groups = []
+    for (head, *entries), refs in rules:
+        hint = entries.pop() if entries and not entries[-1].startswith("- ") else None
+        groups.append([head, entries, hint, refs])
     lines, shown = task
 
     def text():
-        rule_part = ([rule_head] + rule_lines + ([hint] if hint else [])) if rule_lines else []
-        task_part = ([with_receipts(header, receipts_of(shown))] + lines) if lines else []
+        rule_part = [line for head, rows, hint, _ in groups if rows for line in [head, *rows, hint]]
+        # An item can clear both floors. Suppress its task copy only while
+        # that exact revision still fits under the same receipt's rules.
+        visible = {ref for _, rows, _, refs in groups for ref in refs[:len(rows)]}
+        tasks = [item for item in shown
+                 if (item.get("recall_id"), item.get("id"), item.get("revision")) not in visible]
+        task_part = ([with_receipts(header, receipts_of(tasks))] +
+                     [item["injection_text"] for item in tasks]) if tasks else []
         return "\n".join(part for part in [*standing, *rule_part, *task_part] if part)
+
     while len(text()) > HOOK_MAX_CHARS:
-        if hint:
-            hint = None
-        elif rule_lines:
-            rule_lines.pop()
+        hinted = next((group for group in groups if group[2]), None)
+        longest = max((rows for _, rows, _, _ in groups), key=len, default=[])
+        if hinted:
+            hinted[2] = None
+        elif len(longest) > 1 or (longest and not lines):
+            longest.pop()
         elif lines:
             lines.pop()
             shown.pop()
@@ -126,7 +136,10 @@ def render(reply, header, source, standing_only=False):
         found = recall.get("rules_brief")
         if (isinstance(found, dict) and found.get("version") == RULES_VERSION and found.get("state") == "delivered"
                 and isinstance(found.get("text"), str) and 0 < len(found["text"].encode()) <= RULES_MAX_BYTES):
-            rules.extend(found["text"].split("\n"))
+            refs = [(recall.get("recall_id"), row["id"], row["revision"])
+                    for row in found.get("items") or [] if isinstance(row, dict)
+                    and isinstance(row.get("id"), str) and type(row.get("revision")) is int]
+            rules.append((found["text"].split("\n"), refs))
         brief = recall.get("standing_brief")
         if not isinstance(brief, dict) or brief.get("version") != VERSION:
             continue
@@ -141,6 +154,7 @@ def render(reply, header, source, standing_only=False):
     # Source links are complete lines. Keep certified standing replacements and
     # the project rulebook's exact omission count intact even on crowded starts.
     room = HOOK_MAX_CHARS - sum(len(part) + 1 for part in standing) - len(book or "") - 1
+    room -= sum(len(line) + 1 for group, _ in rules for line in group[:2])
     from memory_search_hint import NUDGE, HEADER
     nudge = show_passages and any(isinstance(r.get("task_repo_passages"), list) for r in legs) and len(NUDGE) + 1 <= room
     if nudge:
@@ -155,13 +169,6 @@ def render(reply, header, source, standing_only=False):
     repo_part = [HEADER, *repo_lines] if repo_lines else []
     if nudge:
         repo_part.insert(0, NUDGE)
-    if repo_lines and rules:
-        # The theme lookup already ranked these owner rules for the task.
-        # Give the links space previously used by the lower-ranked theme rows.
-        theme_rows = [line for line in rules[1:] if line.startswith("- ")]
-        if len(theme_rows) > 3:
-            rules = [rules[0], *theme_rows[:3],
-                     f'{len(theme_rows) - 3} more owner rules. Use recall with theme "?" to list the kinds of work.']
     if book is not None and task_start:
         # Certified standing instructions keep their original scope, conflict
         # grouping and replacement notices. Fit whole sections before theme rules.
@@ -173,14 +180,13 @@ def render(reply, header, source, standing_only=False):
                 # A standing replacement must never be lost after its digest advanced.
                 break
         else:
-            selected_rules = [line for line in rules if not line.startswith("Rules for other kinds")]
+            selected_rules = [([line for line in group if not line.startswith("Rules for other kinds")], refs)
+                              for group, refs in rules]
             return fit(parts, selected_rules, ([], []), header)
     normal = [item for item in items(reply) if "standing" not in item]
     if all(isinstance(item.get("injection_text"), str) for item in normal):
         return fit(repo_part + standing, rules, task_block(normal, header), header)
-    if repo_part:
-        prefix = fit(repo_part + standing, rules, ([], []), header)
-        legacy_rows = format_items(normal, header, HOOK_MAX_CHARS - len(prefix) - 1)
-        return "\n".join(part for part in (prefix, legacy_rows) if part)
-    # An older service gives no task-start lines: every row carries its own ids.
-    return "\n".join(part for part in [*standing, "\n".join(rules), format_items(normal, header, 131072)] if part)
+    # Older services have no task-start lines. Budget their formatted rows too.
+    prefix = fit(repo_part + standing, rules, ([], []), header)
+    legacy_rows = format_items(normal, header, max(0, HOOK_MAX_CHARS - len(prefix) - 1))
+    return "\n".join(part for part in (prefix, legacy_rows) if part)

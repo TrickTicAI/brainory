@@ -1,6 +1,6 @@
-use super::super::{credentials::Material, rerank::source};
+use super::super::{credentials::Material, registry, rerank::source};
 use super::*;
-use crate::memory::{domain, retrieval::automatic};
+use crate::memory::{domain, retrieval::automatic, store::items::recheck_grant};
 use memory_protocol::memory::{providers::rerank::Selection, retrieval::Recall};
 pub(super) struct Admitted {
     pub body: Vec<u8>,
@@ -41,7 +41,7 @@ impl Selector {
         {
             return Err(Error::Conflict);
         }
-        let policies = super::policy::policies(&mut a, settings).await?;
+        let policies = super::policy::policies(&mut a.tx, scope, settings).await?;
         let selection = Selection {
             workspace_id: q.workspace_id,
             observation_id: q.observation_id,
@@ -87,21 +87,33 @@ impl Selector {
         // configuration SHARE locks, avoiding lock upgrades across requests.
         a.commit().await?;
         let mut tx = self.providers.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,24024))")
-            .bind(scope.tenant_id.to_string())
-            .execute(&mut *tx)
-            .await?;
-        for (index, policy) in policies.iter().enumerate() {
-            let binding = (index > 0).then_some(scope.binding_id);
-            let (calls, active) = super::policy::counts(&mut tx, scope.tenant_id, binding).await?;
-            let (other_calls,other_active):(i64,i64)=sqlx::query_as("SELECT coalesce(sum(requests_reserved) FILTER(WHERE created_at>=date_trunc('hour',clock_timestamp())),0)::bigint,count(*) FILTER(WHERE state IN ('reserved','dispatched') AND expires_at>clock_timestamp()) FROM memory_provider_usage WHERE tenant_id=$1 AND ($2::uuid IS NULL OR binding_id=$2) AND (created_at>=date_trunc('hour',clock_timestamp()) OR expires_at>clock_timestamp())")
-                .bind(scope.tenant_id).bind(binding).fetch_one(&mut *tx).await?;
-            if calls + other_calls >= i64::from(policy.limits.requests_per_hour) {
-                return Err(Error::Quota);
-            }
-            if active + other_active >= i64::from(policy.limits.concurrency) {
-                return Err(Error::Busy);
-            }
+        // The same three locks in the same order as a background call: its
+        // queue, the policies, and the reservation lock under which everyone
+        // counts and reserves (EX-298). The policies are read again here: the
+        // owner can have lowered a limit during the wait, and cannot change it
+        // now before this reservation is durable.
+        registry::serialize(&mut tx, registry::admission_lock(scope.tenant_id, false)).await?;
+        let limits: Vec<_> = super::policy::policies(&mut tx, scope, settings)
+            .await?
+            .into_iter()
+            .zip([scope.tenant_id, scope.binding_id])
+            .map(|(p, id)| (id, p.limits.requests_per_hour, p.limits.concurrency))
+            .collect();
+        registry::serialize(&mut tx, registry::admission_lock(scope.tenant_id, true)).await?;
+        if let Some(refusal) =
+            registry::refusal(&mut tx, scope.tenant_id, &limits, 1, false).await?
+        {
+            return Err(refusal);
+        }
+        // A delivery that used the selector keeps this row share-locked until
+        // it commits. Every lookup of the account waits for the lock held
+        // here, so never wait for the row: this lookup goes on without the
+        // optional selection. The update below then waits for nobody.
+        let free: Option<i64> = sqlx::query_scalar("SELECT revision FROM memory_jev_config WHERE binding_id=$1 FOR NO KEY UPDATE SKIP LOCKED")
+            .bind(scope.binding_id).fetch_optional(&mut *tx).await?;
+        if free.is_none() {
+            tx.rollback().await?;
+            return Err(Error::Busy);
         }
         let limits:Option<(i64,i64)>=sqlx::query_as("UPDATE memory_jev_config SET calls=calls+1,reserved_microusd=reserved_microusd+$3 WHERE binding_id=$1 AND revision=$2 AND calls<$4 AND reserved_microusd<=$5-$3 RETURNING calls,reserved_microusd")
             .bind(scope.binding_id).bind(settings.revision).bind(reserve as i64)
@@ -110,6 +122,9 @@ impl Selector {
         let effect = Uuid::new_v4();
         sqlx::query("INSERT INTO memory_jev_usage(id,binding_id,configuration_revision,state,reserved_microusd,candidates,tenant_id,expires_at) VALUES($1,$2,$3,'dispatched',$4,$5,$6,clock_timestamp()+interval '1 second')")
             .bind(effect).bind(scope.binding_id).bind(settings.revision).bind(reserve as i64).bind(ids.len() as i32).bind(scope.tenant_id).execute(&mut *tx).await?;
+        // Last: neither the waits nor the counts may let a caller without
+        // authority use up an hourly request.
+        recheck_grant(&mut tx, scope).await?;
         tx.commit().await?;
         // Reacquire original policy/source/config after reservation. A changed
         // grant never gets refreshed automatically and a reservation is not

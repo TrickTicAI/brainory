@@ -14,30 +14,33 @@ fn proc_task(root: &std::path::Path) -> PathBuf {
     task
 }
 
-#[test]
-fn retention_set_counts_and_abandoned_staging() {
+fn run_in_child(test: &str) -> bool {
     // Other tests fork to launch providers. A fork can inherit our flock's open
     // file description until exec, even with CLOEXEC, making immediate reclaim
     // after drop nondeterministic. Keep the lease lifecycle in a process that
     // runs only this test; do not weaken the reclamation assertions or sleep.
     const CHILD: &str = "MEMORY_RETENTION_ISOLATED_TEST";
     if std::env::var_os(CHILD).is_none() {
+        let name = format!("memory::providers::managed::tests::retention_tests::{test}");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "memory::providers::managed::tests::retention_tests::retention_set_counts_and_abandoned_staging",
-                "--test-threads=1",
-                "--nocapture",
-            ])
+            .args(["--exact", &name, "--test-threads=1", "--nocapture"])
             .env(CHILD, "1")
             .output()
             .unwrap();
         assert!(
-            output.status.success(),
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "isolated retention test failed:\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        return true;
+    }
+    false
+}
+
+#[test]
+fn retention_set_counts_and_abandoned_staging() {
+    if run_in_child("retention_set_counts_and_abandoned_staging") {
         return;
     }
     let root = Root::new();
@@ -259,6 +262,9 @@ async fn uncommitted_state_blocks_cleanup_until_publication() {
 
 #[tokio::test]
 async fn staging_operation_defers_cleanup_until_it_releases_its_lease() {
+    if run_in_child("staging_operation_defers_cleanup_until_it_releases_its_lease") {
+        return;
+    }
     let h = host(Tool::Codex).await;
     let proc = Root::new();
     let operation = h.manager.operation(h.tenant, Tool::Codex).await.unwrap();

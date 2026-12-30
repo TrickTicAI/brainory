@@ -20,7 +20,7 @@ pub(super) async fn item(
     if project.scope_type != "project" {
         return Err(Error::Denied);
     }
-    let snapshot: Value = sqlx::query_scalar("SELECT r.snapshot FROM memory_retrieval_receipts r JOIN memory_facade_bindings b ON b.id=r.binding_id WHERE r.id=$1 AND b.account_id=$2 AND b.scope_type='global_user' AND b.upstream_project_id=$3 AND r.actor_id=$4 AND r.session_id IS NOT NULL AND r.purpose='recall' AND r.learning_allowed AND NOT r.withheld AND NOT r.invalidated AND r.snapshot IS NOT NULL AND r.selection @> $5")
+    let snapshot: Value = sqlx::query_scalar("SELECT r.snapshot FROM memory_retrieval_receipts r JOIN memory_facade_bindings b ON b.id=r.binding_id WHERE r.id=$1 AND b.account_id=$2 AND b.scope_type='global_user' AND b.upstream_project_id=$3 AND r.actor_id=$4 AND r.session_id IS NOT NULL AND r.purpose='recall' AND r.learning_allowed AND NOT r.withheld AND NOT r.invalidated AND r.snapshot IS NOT NULL AND memory_output_items(r) @> $5")
         .bind(receipt).bind(project.tenant_id).bind(&project.upstream_owner_id).bind(project.actor_id)
         .bind(json!([{"id":id,"revision":revision}])).fetch_optional(&mut **tx).await?.ok_or(Error::Denied)?;
     let snapshot: Snapshot = serde_json::from_value(snapshot)?;
@@ -89,7 +89,7 @@ impl Sources for GlobalSources {
         // Source IDs are exact receipts; the queued pair binds the item and the
         // project handoff. This port cannot be used as a general global reader.
         let receipt: Uuid = source.id.parse().map_err(|_| jobs::Error::Invalid)?;
-        let row: (String, i64, Uuid) = sqlx::query_as("SELECT q.item_id,q.item_revision,q.handoff_id FROM memory_feedback_judge_queue q JOIN memory_capture_handoffs h ON h.id=q.handoff_id JOIN memory_capture_sources c ON c.id=h.source_id JOIN memory_retrieval_receipts rr ON rr.id=q.receipt_id AND rr.session_id=c.session_id AND rr.actor_id=c.actor_id WHERE h.phase='final' AND h.created_at>rr.created_at AND q.receipt_id=$1 AND q.item_id IN (SELECT id FROM memory_item_versions WHERE tenant_id=$2 AND lineage_id=$3) AND c.binding_id=$4 AND c.actor_id=$5 AND q.item_revision=$6")
+        let row: (String, i64, Uuid) = sqlx::query_as("SELECT q.item_id,q.item_revision,q.handoff_id FROM memory_feedback_judge_queue q JOIN memory_capture_handoffs h ON h.id=q.handoff_id JOIN memory_capture_sources c ON c.id=h.source_id JOIN memory_retrieval_receipts rr ON rr.id=q.receipt_id AND c.session_id IN (SELECT x.session_id FROM memory_receipt_sessions(rr) x) AND rr.actor_id=c.actor_id WHERE h.phase='final' AND h.created_at>rr.created_at AND q.receipt_id=$1 AND q.item_id IN (SELECT id FROM memory_item_versions WHERE tenant_id=$2 AND lineage_id=$3) AND c.binding_id=$4 AND c.actor_id=$5 AND q.item_revision=$6")
             .bind(receipt).bind(r.scope.tenant_id).bind(source.lineage).bind(r.scope.binding_id).bind(r.scope.actor_id).bind(source.revision)
             .fetch_optional(&mut **tx).await?.ok_or(jobs::Error::Denied)?;
         if !r

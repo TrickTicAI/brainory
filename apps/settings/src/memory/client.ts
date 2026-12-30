@@ -361,7 +361,7 @@ function evidence(value: Record<string, unknown>): Partial<ScorecardSection> {
     ['window_days', 'injected', 'decided', 'cant_tell', 'unchecked', 'precision_floor'], ['coverage', 'assessed_precision'], ['enough'])
   if (injection && record(value.injection_quality)) {
     const raw = value.injection_quality
-    for (const key of ['distinct_items', 'distinct_sessions', 'missing_session_items'] as const) {
+    for (const key of ['distinct_items', 'distinct_sessions', 'missing_session_items', 'unknown_receipts'] as const) {
       if (key in raw) {
         const n = raw[key]
         injection[key] = typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : null
@@ -405,9 +405,9 @@ function section(value: unknown, scale: number): ScorecardSection | ScorecardUna
       fallback: value.automatic_health.fallback === true,
     } } : {}),
     ...(record(value.automatic_injection) ? { automatic_injection: Object.fromEntries(
-      ['lookups', 'injection_rate', 'empty_share', 'average_items', 'average_bytes', 'byte_coverage', 'global_share'].map((key) => {
+      ['lookups', 'confirmed', 'unknown', 'injection_rate', 'empty_share', 'average_items', 'average_bytes', 'byte_coverage', 'global_share'].map((key) => {
         const n = (value.automatic_injection as Record<string, unknown>)[key]
-        const max = ['lookups', 'average_items', 'average_bytes'].includes(key) ? Number.MAX_SAFE_INTEGER : 1
+        const max = ['lookups', 'confirmed', 'unknown', 'average_items', 'average_bytes'].includes(key) ? Number.MAX_SAFE_INTEGER : 1
         return [key, typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= max ? n : null]
       }),
     ) as unknown as NonNullable<ScorecardSection['automatic_injection']> } : {}),

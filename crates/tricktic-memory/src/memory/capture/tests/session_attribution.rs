@@ -377,6 +377,7 @@ impl adapters::Adapter for Adapter {
         Ok(adapters::Reply {
             value: json!({"output":{"verdict":"positive","score":0.8,"reason":"Synthetic observed outcome."}}),
             observed_model: m.model.clone(),
+            billed_tokens: None,
             observed_revision: m.model_revision.clone(),
             cost: Cost::Unknown,
         })
@@ -462,6 +463,11 @@ async fn production_composition_grades_global_and_enforces_both_provider_policie
             // A previous project-owned call must consume the global quota too.
             sqlx::query("UPDATE memory_provider_policies SET policy=jsonb_set(policy,'{limits,requests_per_hour}','1'),revision=revision+1 WHERE scope_id=$1")
                 .bind(g.binding_id).execute(&f.pool).await.unwrap();
+            // The same memory is graded again at once to reach that quota.
+            sqlx::query("UPDATE memory_usefulness_grading SET regrade_after=interval '0'")
+                .execute(&f.pool)
+                .await
+                .unwrap();
             f.source = f
                 .capture
                 .register_attested(
@@ -540,3 +546,196 @@ async fn report_cutoff_prevents_late_project_capture_from_double_counting_global
         1
     );
 }
+
+/// EX-300: a host derives one session id per binding, so the global half of a
+/// lookup carries its own. Only the shared composition ties the two together.
+async fn host_lookup(f: &Fixture, g: &Scope, project_session: Uuid, global_session: Uuid) -> Uuid {
+    let project = recall(f).await;
+    let global = lookup(f, g, global_session).await;
+    let composition = Uuid::new_v4();
+    sqlx::query("INSERT INTO memory_recall_events(id,ticket_hash,account_id,binding_id,actor_id,client_event_id,automatic,expected_legs) VALUES($1,'fixture',$2,$3,$4,$5,true,2)")
+        .bind(composition).bind(f.scope.tenant_id).bind(f.scope.binding_id).bind(f.scope.actor_id).bind(Uuid::new_v4())
+        .execute(&f.pool).await.unwrap();
+    let id = |v: &Value| v["recall_id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    let linked =
+        sqlx::query("UPDATE memory_retrieval_receipts SET composition_id=$1 WHERE id=ANY($2)")
+            .bind(composition)
+            .bind(vec![id(&project), id(&global)])
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(linked.rows_affected(), 2);
+    assert_ne!(project_session, global_session);
+    id(&global)
+}
+async fn queued(f: &Fixture, item: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM memory_feedback_judge_queue WHERE item_id=$1")
+        .bind(item)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+}
+async fn eligible_grades(f: &Fixture, item: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM memory_feedback_eligible WHERE source='judged.v1' AND item_id=$1",
+    )
+    .bind(item)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap()
+}
+pub(super) async fn next_session(f: &mut Fixture) -> Uuid {
+    let session_id = Uuid::new_v4();
+    f.source = f
+        .capture
+        .register_attested(
+            &f.scope,
+            &f.fence,
+            AttestedSource {
+                session_id,
+                observation: f.observation.clone(),
+                agent: "codex".into(),
+                client_version: VERSION,
+                run_id: None,
+                incarnation: Uuid::new_v4(),
+                lineage: Uuid::new_v4(),
+                excluded: false,
+                internal: false,
+            },
+        )
+        .await
+        .unwrap();
+    f.generation = Uuid::new_v4();
+    session_id
+}
+
+#[tokio::test]
+async fn global_half_of_a_host_lookup_is_graded_with_the_project_session() {
+    let f = fixture().await;
+    let project = import_memory(&f).await;
+    let (g, record) = global(&f).await;
+    let own = session(&f).await;
+    let receipt = host_lookup(&f, &g, own, Uuid::new_v4()).await;
+    // The same global memory shown to another session is not this session's.
+    lookup(&f, &g, Uuid::new_v4()).await;
+    final_handoff(&f).await;
+    assert_eq!(queued(&f, &project.id).await, 1);
+    let graded: Vec<Uuid> =
+        sqlx::query_scalar("SELECT receipt_id FROM memory_feedback_judge_queue WHERE item_id=$1")
+            .bind(&record.id)
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(graded, [receipt]);
+    let fake = UsefulnessJudge::new(0);
+    let worker = worker(&f, fake.clone()).await;
+    assert_eq!(worker.dispatch_learning().await.unwrap(), 2);
+    assert!(worker.run_one().await.unwrap());
+    assert!(worker.run_one().await.unwrap());
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(eligible_grades(&f, &record.id).await, 1);
+    assert_eq!(eligible_grades(&f, &project.id).await, 1);
+    // Any excluded source of the project session withdraws both grades.
+    sqlx::query("INSERT INTO memory_capture_sources(id,binding_id,actor_id,session_id,host_id,workspace_id,repository_id,observation,client_version,agent,run_id,source_kind,incarnation,lineage,excluded) SELECT gen_random_uuid(),binding_id,actor_id,session_id,host_id,workspace_id,repository_id,observation,client_version,agent,run_id,source_kind,gen_random_uuid(),gen_random_uuid(),true FROM memory_capture_sources WHERE id=$1")
+        .bind(f.source).execute(&f.pool).await.unwrap();
+    assert_eq!(eligible_grades(&f, &record.id).await, 0);
+    assert_eq!(eligible_grades(&f, &project.id).await, 0);
+}
+
+#[tokio::test]
+async fn global_half_of_a_host_lookup_adds_no_work_while_grading_is_off() {
+    let f = fixture().await;
+    import_memory(&f).await;
+    let (g, record) = global(&f).await;
+    sqlx::query("UPDATE memory_usefulness_grading SET enabled=false")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    host_lookup(&f, &g, session(&f).await, Uuid::new_v4()).await;
+    final_handoff(&f).await;
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT item_id FROM memory_feedback WHERE source='implicit.v2'")
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_ne!(rows[0], record.id);
+    assert_eq!(queue_count(&f).await, 0);
+}
+
+#[tokio::test]
+async fn one_grade_covers_a_memory_until_it_is_due_again() {
+    let mut f = fixture().await;
+    let record = import_memory(&f).await;
+    let fake = UsefulnessJudge::new(0);
+    let worker = worker(&f, fake.clone()).await;
+    let implicit = "SELECT count(*) FROM memory_feedback WHERE source='implicit.v2'";
+    recall(&f).await;
+    final_handoff(&f).await;
+    assert_eq!(queued(&f, &record.id).await, 1);
+    // Waiting for its grade: a second session does not ask again.
+    next_session(&mut f).await;
+    recall(&f).await;
+    final_handoff(&f).await;
+    assert_eq!(queued(&f, &record.id).await, 1);
+    assert_eq!(worker.dispatch_learning().await.unwrap(), 1);
+    assert!(worker.run_one().await.unwrap());
+    // Graded: still covered, and the alarm does not call it a missing grade.
+    next_session(&mut f).await;
+    recall(&f).await;
+    final_handoff(&f).await;
+    assert_eq!(queued(&f, &record.id).await, 1);
+    let observed: i64 = sqlx::query_scalar(implicit)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(observed, 3, "every session still records its observation");
+    let covered: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM memory_feedback WHERE source='implicit.v2' AND reason='grade_not_due'",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(covered, 2, "the two without a request say why");
+    let missing: bool = sqlx::query_scalar(include_str!("../../quality/missing_grades.sql"))
+        .bind(f.scope.binding_id)
+        .bind(time::OffsetDateTime::now_utc() + time::Duration::hours(3))
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(!missing);
+    // Two days later a helpful grade still covers it, a miss no longer does.
+    let due = |signal: &'static str, days: i32| {
+        let (pool, id, revision, tenant) = (
+            f.pool.clone(),
+            record.id.clone(),
+            record.revision,
+            f.scope.tenant_id,
+        );
+        async move {
+            sqlx::query("UPDATE memory_feedback SET signal=$1,score=CASE WHEN $1='negative' THEN -1 ELSE 1 END,recorded_at=clock_timestamp()-make_interval(days=>$2) WHERE source='judged.v1'")
+                .bind(signal).bind(days).execute(&pool).await.unwrap();
+            sqlx::query_scalar::<_, bool>("SELECT memory_grade_due($1,$2,$3)")
+                .bind(tenant)
+                .bind(id)
+                .bind(revision)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(!due("positive", 2).await);
+    assert!(!due("negative", 0).await);
+    assert!(due("negative", 2).await);
+    assert!(due("positive", 8).await);
+    next_session(&mut f).await;
+    recall(&f).await;
+    final_handoff(&f).await;
+    assert_eq!(queued(&f, &record.id).await, 2);
+    assert_eq!(worker.dispatch_learning().await.unwrap(), 1);
+    assert!(worker.run_one().await.unwrap());
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+}
+
+#[path = "grade_coverage.rs"]
+mod grade_coverage;

@@ -231,14 +231,25 @@ pub(in crate::memory) async fn alarms_due_at(
     for (binding, generation) in rows {
         let grants: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM memory_facade_grants WHERE binding_id=$1 AND actor_kind='owner' AND NOT read_only AND 'memory.manage_content'=ANY(capabilities) AND 'memory.inspect'=ANY(capabilities) AND revoked_at IS NULL AND expires_at>clock_timestamp() AND security_authority_current(security_generation) ORDER BY expires_at DESC,id")
             .bind(binding).fetch_all(pool).await?;
-        let mut completed = false;
+        let (mut admitted, mut completed) = (false, false);
         for grant in grants {
             let Ok((scope, fence)) = authority.grant_principal(grant).await else {
                 continue;
             };
-            if quality.refresh_alarms(&scope, &fence, now).await.is_ok() {
-                completed = true;
+            if let Ok(all) = quality.refresh_alarms(&scope, &fence, now).await {
+                admitted = true;
+                // A rule that did not finish is asked again on the next sweep.
+                completed = all;
                 break;
+            }
+        }
+        if !admitted {
+            // Leave the grant failure visible and retry on the blocked cadence.
+            if Quality::clear_resolved(context, binding, now)
+                .await
+                .is_err()
+            {
+                tracing::warn!("could not reconcile blocked binding alarms");
             }
         }
         sqlx::query("UPDATE memory_scorecard_schedule SET alarms_next_at=$4::timestamptz+CASE WHEN $3 THEN interval '1 hour' ELSE interval '5 minutes' END,alarms_last_state=CASE WHEN $3 THEN 'completed' ELSE 'blocked_policy_or_unavailable' END WHERE binding_id=$1 AND alarms_generation=$2")

@@ -155,3 +155,44 @@ fn a_section_needs_review_when_a_merged_rule_changes() {
         "member_erased"
     );
 }
+
+#[test]
+fn a_smaller_window_goes_out_in_the_fewest_equal_calls() {
+    let rules: Vec<usize> = (0..36).collect();
+    let sizes = |n: usize, most: usize| {
+        let batches = deliver::even_batches(&rules[..n], |batch| batch.len() <= most);
+        assert_eq!(batches.concat(), rules[..n], "every rule once, in order");
+        batches.iter().map(|b| b.len()).collect::<Vec<_>>()
+    };
+    assert_eq!(sizes(36, CHUNK), [18, 18]);
+    assert_eq!(sizes(25, CHUNK), [13, 12]);
+    assert_eq!(sizes(24, CHUNK), [24]);
+    assert_eq!(sizes(1, CHUNK), [1]);
+    assert!(sizes(0, CHUNK).is_empty());
+    // Long rules: more calls, never more than a task start may make.
+    assert_eq!(sizes(36, 12), [12, 12, 12]);
+    assert_eq!(sizes(36, 9), [9, 9, 9, 9]);
+}
+
+#[test]
+fn rules_too_long_for_equal_calls_never_cost_the_closest_ones_their_score() {
+    // The bytes of each rule, closest first, and what one call carries.
+    let sizes = |rules: &[usize]| {
+        let batches = deliver::even_batches(rules, |batch| {
+            batch.len() <= CHUNK && batch.iter().sum::<usize>() <= 100
+        });
+        let sent = batches.concat();
+        assert_eq!(sent, rules[..sent.len()], "the closest rules, in order");
+        batches.iter().map(|b| b.len()).collect::<Vec<_>>()
+    };
+    // Four calls of nine would put 180 into the first one.
+    let mut rules = vec![20; 9];
+    rules.extend([1; 27]);
+    assert_eq!(sizes(&rules), [5, 24, 7]);
+    // More than four calls carry: the farthest rules stay out.
+    assert_eq!(sizes(&[20; 36]), [5, 5, 5, 5]);
+    // One that never fits goes alone, so the others keep their score.
+    let mut rules = vec![1; 36];
+    rules[1] = 101;
+    assert_eq!(sizes(&rules), [1, 1, 24, 10]);
+}

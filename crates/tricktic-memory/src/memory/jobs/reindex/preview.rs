@@ -8,8 +8,11 @@ impl Reindex {
         model: &Model,
         revision: i64,
     ) -> Result<Value> {
-        let policies: Vec<(Uuid,i64)> = sqlx::query_as("SELECT scope_id,revision FROM memory_provider_policies WHERE tenant_id=$1 AND scope_id=ANY($2) ORDER BY scope_id FOR SHARE")
+        // Locked in the one order of `policy::shared`, the account's row first.
+        let mut policies: Vec<(Uuid,i64)> = sqlx::query_as("SELECT scope_id,revision FROM memory_provider_policies WHERE tenant_id=$1 AND scope_id=ANY($2) ORDER BY scope_id<>$1,scope_id FOR SHARE")
             .bind(a.scope.tenant_id).bind(vec![a.scope.tenant_id,a.scope.binding_id]).fetch_all(&mut *a.tx).await?;
+        // Stored previews compare this list, and they hold it by id.
+        policies.sort_unstable();
         let egress: Option<(i64,bool,bool)> = sqlx::query_as("SELECT revision,model_allowed,cloud_allowed FROM memory_job_egress WHERE binding_id=$1 FOR SHARE")
             .bind(a.scope.binding_id).fetch_optional(&mut *a.tx).await?;
         let pointer = Self::pointer(a).await?;

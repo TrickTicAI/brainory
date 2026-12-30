@@ -71,6 +71,21 @@ pub(super) fn output(r: &Request, value: &Value) -> Result<()> {
     // Old v1 producers may omit the new nullable field. Do not relax any
     // other required field or unknown-field check.
     let mut compatible = value.clone();
+    if r.mode == Mode::Distill {
+        if let Some(obj) = compatible.as_object_mut() {
+            let corrections = obj.entry("owner_corrections").or_insert_with(|| json!([]));
+            // EX-274: an output from before reach existed keeps its
+            // corrections in their project.
+            for item in corrections.as_array_mut().into_iter().flatten() {
+                if let Some(item) = item.as_object_mut() {
+                    // Legacy responses are checked on this clone only.
+                    item.entry("message").or_insert_with(|| json!(""));
+                    item.entry("reach").or_insert_with(|| json!("project"));
+                    item.entry("portable").or_insert_with(|| json!(false));
+                }
+            }
+        }
+    }
     if matches!(r.mode, Mode::Distill | Mode::Reflection | Mode::Guidance) {
         if let Some(facts) = compatible.get_mut("facts").and_then(Value::as_array_mut) {
             for fact in facts {

@@ -2,6 +2,15 @@ use super::*;
 impl Context {
     /// Receipt acknowledges exact pack injection, never a learned usefulness label.
     pub async fn deliver(&self, s: &Scope, f: &Fence, q: DeliveryRequest) -> Result<Value> {
+        self.deliver_output(s, f, q, None).await
+    }
+    pub(super) async fn deliver_output(
+        &self,
+        s: &Scope,
+        f: &Fence,
+        q: DeliveryRequest,
+        emitted: Option<Vec<crate::memory::retrieval::events::Appearance>>,
+    ) -> Result<Value> {
         if q.sequence < 0
             || !["managed_launch", "prompt", "proactive"].contains(&q.surface.as_str())
         {
@@ -16,6 +25,16 @@ impl Context {
             return Err(Error::Denied);
         }
         sources::workspace(&mut a, q.source_id, q.observation_id).await?;
+        if let Some(items) = emitted {
+            if !copy.request.automatic || q.surface != "prompt" {
+                return Err(Error::Denied);
+            }
+            let retrieval: Uuid = sqlx::query_scalar(
+                "SELECT retrieval_id FROM memory_context_packs WHERE id=$1 AND binding_id=$2 AND actor_id=$3")
+                .bind(id).bind(s.binding_id).bind(s.actor_id)
+                .fetch_one(&mut *a.tx).await?;
+            crate::memory::retrieval::events::confirm(&mut a, retrieval, items, None).await?;
+        }
         let receipt:Uuid=sqlx::query_scalar("INSERT INTO memory_context_deliveries(id,pack_id,source_id,observation_id,surface,sequence) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(pack_id,source_id,surface,sequence) DO UPDATE SET id=memory_context_deliveries.id RETURNING id")
             .bind(Uuid::new_v4()).bind(id).bind(q.source_id).bind(q.observation_id).bind(&q.surface).bind(q.sequence).fetch_one(&mut *a.tx).await?;
         a.commit().await?;

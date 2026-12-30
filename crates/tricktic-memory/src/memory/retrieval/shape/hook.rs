@@ -105,4 +105,57 @@ mod tests {
         assert!(body.ends_with("restore.") && body.chars().count() <= text::LESSON_CHARS);
         assert!(body.chars().count() > text::LESSON_CHARS / 2);
     }
+
+    #[test]
+    fn correction_preview_keeps_clipped_words_and_withholds_sensitive_content() {
+        let mut r = crate::memory::domain::tests::record();
+        r.metadata = json!({"source":"owner_correction"});
+        let words = "שמור — Don't drop v1.2, ever! Even in tests.";
+        r.title = format!("Owner correction · {words}");
+        r.summary = format!("{words} Unless explicitly approved.");
+        let item = json!({"id":"mem_0123456789","title":r.title,"summary":r.summary});
+        let secret = "token ghp_0123456789abcdefghijklmnop";
+        let (before, included, remaining) = line(&item, Some(secret), 500);
+        assert!(!included);
+        assert_eq!(remaining, 500);
+        assert_eq!(
+            text::compact_correction(&r, &before).unwrap(),
+            format!("- [project] Owner correction: {} (mem_456789)", r.summary)
+        );
+        let long = format!("Previous agent action: {}end.", "continued ".repeat(100));
+        let (before, included, _) = line(&item, Some(&long), 1000);
+        assert!(included && before.ends_with("… (mem_456789)"));
+        let after = text::compact_correction(&r, &before).unwrap();
+        assert_eq!(after, before.replacen(&r.title, "Owner correction", 1));
+        assert!(after.len() < before.len() && after.chars().count() < text::LESSON_CHARS);
+    }
+
+    #[test]
+    fn correction_preview_keeps_ambiguous_titles_and_partial_matches() {
+        let mut r = crate::memory::domain::tests::record();
+        r.metadata = json!({"source":"owner_correction"});
+        r.title = "Owner correction · Café: keep it".into();
+        r.summary = "Café: keep it".into();
+        for body in [
+            "Café: keep it",
+            "Café: Keep it",
+            "Café, keep it",
+            "Café: keep it!",
+            "Café: keep items",
+            "Café: keep…",
+        ] {
+            let line = format!("- [global] {}: {body} (m1)", r.title);
+            assert!(text::compact_correction(&r, &line).is_none());
+        }
+        let line = format!("- [global] {}: {} (m1)", r.title, r.summary);
+        r.metadata = json!({});
+        assert!(text::compact_correction(&r, &line).is_none());
+        r.metadata = json!({"source":"owner_correction"});
+        r.summary.push_str(" only on Fridays");
+        assert!(text::compact_correction(&r, &line).is_none());
+        r.summary = "א".repeat(82);
+        r.title = format!("Owner correction · {}", "א".repeat(81));
+        let line = format!("- {}: {} (m1)", r.title, r.summary);
+        assert!(text::compact_correction(&r, &line).is_none());
+    }
 }

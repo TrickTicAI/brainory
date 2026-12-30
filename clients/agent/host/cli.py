@@ -392,6 +392,7 @@ def doctor(full, cwd):
         except ClientError as exc:
             report[scope] = {"state": exc.reason}
             ok = ok and scope != GLOBAL
+    report["dropped_briefings"] = memory.dropped_briefings()
     if full:
         from installer.main import active_root
         active = active_root(Path.home())
@@ -483,7 +484,7 @@ def main(argv=None):
                 "invalid_id": " forget and correct need an exact memory id (mem_...) or pending-save id"
                               " (memcand_...); nothing was searched or changed. Find the id with `tricktic-mem recall`.",
                 "not_found": " No memory or pending save has that id in this repository's or global memory.",
-                "memory_not_shown": " This memory was never shown to this caller in that recall. Use the memory_item_id and recall_id from the same briefing or recall row.",
+                "memory_not_shown": " This memory was never shown to this caller in that recall. Send the same mark again with the recall_id that did: in a recall result, the one on the memory's own row; in a briefing, the one in the heading above the memory. Where that heading names two, take the one for the label on the memory's line, [project] or [global].",
                 "candidate_host_only": " Pending saves (memcand_...) can be withdrawn only from a host session.",
                 "task_unidentified": " No task identity was found; pass --board-unit, --task or --branch.",
                 "invalid_task": " Use a board unit such as EX-95 or a task id of at most 200 characters.",

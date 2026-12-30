@@ -1,7 +1,7 @@
 """Optional native task boundaries, fake HTTP and private temporary homes."""
 import uuid
 from unittest.mock import patch
-from automatic_context import boundary_query
+from automatic_context import boundary_query, settle_task
 from context.client import ContextClient
 from test_context import ContextServer
 from test_capture import Fixture
@@ -22,6 +22,7 @@ class BoundedRecallTests(Fixture):
                       dict(payload, task_id='repair', prompt='Repair recovery')]:
             query, source = boundary_query(event, 'fixture', 'codex')
             self.assertTrue(client.automatic_task(event, query, source, session, emitted.append))
+            settle_task(event, True)
         requests = [r for r in self.server.requests if r[0].endswith('/context-pack')]
         self.assertEqual(len(requests), 2)
         self.assertEqual([r[1]['bounded_recall']['trigger'] for r in requests], ['task_start', 'task_change'])

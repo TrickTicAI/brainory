@@ -99,9 +99,13 @@ class Handles(unittest.TestCase):
         memory.remember_receipt("project:my-repo", {"recall_id": P_RECEIPT, "memory_item_ids": [LONG_ID, other]})
         memory.remember_receipt("global_user", {"recall_id": G_RECEIPT, "memory_item_ids": [],
                                                 "rules_brief": {"items": [{"id": "mem_bbbbbbbb-1111-1111-1111-111111abcdef"}]}})
-        # The receipt of another block given: the one that delivered it is used.
-        resolved = memory.resolve({"memory_item_id": "mem_39c4ff", "recall_id": G_RECEIPT, "verdict": "useful"})
-        self.assertEqual((resolved["memory_item_id"], resolved["recall_id"]), (LONG_ID, P_RECEIPT))
+        given = {"memory_item_id": "mem_39c4ff", "verdict": "useful"}
+        self.assertEqual(memory.resolve(given), dict(given, memory_item_id=LONG_ID, recall_id=P_RECEIPT))
+        # EX-299: a given receipt is never replaced, whether it is of another
+        # block or was never saved here. The service decides about the pair.
+        for receipt in (G_RECEIPT, "99999999-9999-4999-8999-999999999999"):
+            self.assertEqual(memory.resolve(dict(given, recall_id=receipt)),
+                             dict(given, memory_item_id=LONG_ID, recall_id=receipt))
         # A delivered rule resolves too; a correction keeps its other fields.
         fixed = memory.resolve({"memory_item_id": "mem_abcdef", "content": "new"})
         self.assertEqual(fixed, {"memory_item_id": "mem_bbbbbbbb-1111-1111-1111-111111abcdef", "content": "new"})

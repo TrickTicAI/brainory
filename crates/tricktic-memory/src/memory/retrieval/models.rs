@@ -41,14 +41,31 @@ pub const SHIPPED: &[Calibrated] = &[
         calibration: VOYAGE_4_LARGE_SPACE_CALIBRATION,
         listed_as: None,
     },
+    // EX-310: the cheaper model. Its scores reach every cutoff on the scale
+    // of the model above (providers/rerank/scale.rs, docs/ops/ranking-model.md).
+    Calibrated {
+        surface: Surface::Rerank,
+        provider: "openrouter-voyage-rerank",
+        model: "voyageai/rerank-3-lite",
+        revision: "rerank-3-lite.openrouter-contract.v1",
+        space_model: "openrouter-voyage:voyageai/voyage-4-large",
+        calibration: VOYAGE_4_LARGE_SPACE_CALIBRATION,
+        listed_as: None,
+    },
 ];
+/// The first entry of a provider is the one a new install is set up with.
 pub fn shipped(surface: Surface, provider: &str) -> Option<&'static Calibrated> {
     SHIPPED
         .iter()
         .find(|c| c.surface == surface && c.provider == provider)
 }
 pub fn calibrated(surface: Surface, m: &Model) -> Option<&'static Calibrated> {
-    shipped(surface, &m.provider).filter(|c| c.model == m.model && c.revision == m.model_revision)
+    SHIPPED.iter().find(|c| {
+        c.surface == surface
+            && c.provider == m.provider
+            && c.model == m.model
+            && c.revision == m.model_revision
+    })
 }
 /// Cutoffs for a read space; `None` when the release has none for it.
 pub fn space(space_model: &str) -> Option<SpaceCalibration> {
@@ -61,6 +78,7 @@ pub fn space(space_model: &str) -> Option<SpaceCalibration> {
 mod tests {
     use super::*;
     use crate::memory::providers::{embeddings, rerank};
+    use memory_protocol::memory::providers::{Capability, Placement};
     #[test]
     fn shipped_entries_name_the_installed_adapters_and_carry_cutoffs_and_no_price() {
         let search = shipped(Surface::Embedding, embeddings::OPENROUTER_VOYAGE).unwrap();
@@ -76,6 +94,24 @@ mod tests {
         let ranking = shipped(Surface::Rerank, rerank::OPENROUTER_PROVIDER).unwrap();
         assert_eq!(ranking.model, rerank::OPENROUTER_MODEL);
         assert_eq!(ranking.revision, rerank::OPENROUTER_REVISION);
+        // EX-310: the cheaper model is a second choice, never the first.
+        let mut m = Model {
+            provider: rerank::OPENROUTER_PROVIDER.into(),
+            model: rerank::OPENROUTER_LITE_MODEL.into(),
+            model_revision: rerank::OPENROUTER_LITE_REVISION.into(),
+            catalog_revision: rerank::CATALOG.into(),
+            parameters: Default::default(),
+            capability: Capability::Rerank,
+            placement: Placement::Cloud,
+            endpoint: rerank::OPENROUTER_ENDPOINT.into(),
+            region: rerank::REGION.into(),
+            credential: None,
+            space: None,
+        };
+        assert!(calibrated(Surface::Rerank, &m).is_some());
+        assert!(calibrated(Surface::Embedding, &m).is_none());
+        m.model_revision = rerank::OPENROUTER_REVISION.into();
+        assert!(calibrated(Surface::Rerank, &m).is_none());
         for c in SHIPPED {
             assert!(c.calibration.threshold > 0.0 && c.calibration.noise_floor > 0.0);
             assert_eq!(space(c.space_model), Some(search.calibration));

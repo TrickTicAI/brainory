@@ -29,6 +29,7 @@ mod tests;
 pub(in crate::memory) mod timing;
 pub(in crate::memory) mod tools;
 mod view;
+mod words;
 pub use host::{HostAttestation, HostPromotion};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -127,6 +128,19 @@ impl ItemStore {
         } else {
             "remember"
         };
+        let compared = (scope.actor_kind == ActorKind::Agent || relayed.is_some())
+            && proposal.target.is_none()
+            && !proposal.forget
+            && proposal.record.kind == "semantic";
+        // The slow part, done while the project is still free for others. Admission
+        // changes only the sources, so this stays the answer for the same record.
+        let before = if compared && self.context().enabled() {
+            timing::mark(timing::Stage::Dedupe);
+            self.search_before(scope, &proposal.record).await
+        } else {
+            None
+        };
+        timing::mark(timing::Stage::Admission);
         let mut a = self.access(scope, fence, capability, true).await?;
         if scope.actor_kind != ActorKind::Owner
             || scope.scope_type == "business_context"
@@ -157,12 +171,8 @@ impl ItemStore {
             }
         }
         timing::mark(timing::Stage::Dedupe);
-        if (scope.actor_kind == ActorKind::Agent || relayed.is_some())
-            && proposal.target.is_none()
-            && !proposal.forget
-            && proposal.record.kind == "semantic"
-        {
-            proposal.target = a.duplicate_target(&proposal.record).await?;
+        if compared {
+            proposal.target = a.duplicate_target_after(&proposal.record, before).await?;
         }
         timing::mark(timing::Stage::Insert);
         let target = if let Some(t) = &proposal.target {
@@ -294,7 +304,8 @@ impl ItemStore {
         };
         if automatic {
             timing::checkpoint(timing::Stage::Promotion).await;
-            let result = a.promote(&c, None).await?;
+            let no_duplicate = compared && c.proposal.target.is_none();
+            let result = a.promote_checked(&c, None, no_duplicate).await?;
             automatic = result["status"] == "promoted";
             c = a.candidate(&c.id).await?;
         }

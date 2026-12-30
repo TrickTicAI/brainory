@@ -49,7 +49,8 @@ fn offerable(
     applicability: &Applicability,
     sensitivity: &str,
 ) -> bool {
-    item.scope_id == r.scope.upstream_project_id
+    item.metadata["source"] != "owner_correction"
+        && item.scope_id == r.scope.upstream_project_id
         && item.scope_type == r.scope.scope_type
         && &item.applicability == applicability
         && item.sensitivity == sensitivity

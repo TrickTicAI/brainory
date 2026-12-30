@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from automatic_context import boundary_query
+from automatic_context import boundary_query, settle_task
 from host.standing import render
 from memory_search_hint import consume, delivered, HEADER, NUDGE
 
@@ -28,6 +28,7 @@ class SearchHint(unittest.TestCase):
     def start(self, unit, agent="claude"):
         p = dict(self.payload, board_unit_id=unit)
         _, source = boundary_query(p, "repo", agent)
+        settle_task(p, True)  # As the hook does when its text is out.
         reply = {"result": {"structuredContent": {"recall": {"task_repo_passages": [
             {"score": 2-i, "line": line} for i, line in enumerate(self.lines)]}}}}
         return p, render(reply, "", source)

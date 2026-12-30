@@ -7,6 +7,9 @@ use memory_protocol::memory::{Fence, Mode, Scope};
 use serde_json::{json, Map, Value};
 use time::OffsetDateTime;
 pub(crate) mod judging;
+#[cfg(test)]
+mod refusal_tests;
+mod refusals;
 
 /// Default alarm settings, used until the owner saves their own for a binding
 /// (EX-67: `PUT /health/config`, stored in `memory_health_config`).
@@ -123,12 +126,15 @@ impl Health {
         )
         .fetch_one(&mut *a.tx)
         .await?;
-        // Recall deliveries to users; setup, test and internal recall excluded.
-        let (injections, last_injection, first_injection): (
-            i64,
-            Option<OffsetDateTime>,
-            Option<OffsetDateTime>,
-        ) = sqlx::query_as("SELECT count(*) FILTER (WHERE created_at>$2),max(created_at),min(created_at) FROM memory_retrieval_receipts WHERE binding_id=$1 AND purpose='recall'")
+        // Silence tracks lookup activity, including normal abstention. A hook
+        // counts as a delivery only when its client confirmed nonempty output.
+        let (lookups, last_lookup, first_injection, injections, last_injection): (
+            i64, Option<OffsetDateTime>, Option<OffsetDateTime>, i64, Option<OffsetDateTime>,
+        ) = sqlx::query_as("SELECT count(*) FILTER (WHERE created_at>$2),max(created_at),min(created_at),
+           count(*) FILTER (WHERE created_at>$2 AND delivered),max(created_at) FILTER (WHERE delivered)
+           FROM (SELECT r.created_at,NOT r.hook OR cardinality(r.emitted_positions)>0 AND jsonb_array_length(memory_output_items(r))>0 AS delivered
+              FROM memory_retrieval_receipts r WHERE binding_id=$1 AND purpose='recall'
+                AND traffic IS NULL AND NOT invalidated AND NOT withheld) t")
             .bind(binding).bind(now - window).fetch_one(&mut *a.tx).await?;
         // Captured session work from ordinary (not internal or excluded) sources.
         let (activity, last_activity, first_activity): (
@@ -147,16 +153,63 @@ impl Health {
             .bind(binding).bind(now - time::Duration::days(REVIEW_SLO_DAYS)).fetch_one(&mut *a.tx).await?;
         let (queued, running, failed, last_failure): (i64, i64, i64, Option<OffsetDateTime>) = sqlx::query_as("SELECT count(*) FILTER (WHERE state='queued'),count(*) FILTER (WHERE state='running'),count(*) FILTER (WHERE state='failed' AND updated_at>$2),max(updated_at) FILTER (WHERE state='failed' AND updated_at>$2) FROM memory_jobs WHERE binding_id=$1")
             .bind(binding).bind(now - time::Duration::hours(JOB_FAILURE_WINDOW_HOURS)).fetch_one(&mut *a.tx).await?;
-        let (learning_waiting, oldest_learning): (i64, Option<OffsetDateTime>) = sqlx::query_as(
-            "SELECT count(*),min(created_at) FROM memory_learning_queue WHERE binding_id=$1 AND state='pending'",
-        )
-        .bind(binding)
-        .fetch_one(&mut *a.tx)
-        .await?;
-        let alarms: Vec<(String, OffsetDateTime)> = sqlx::query_as("SELECT code,first_seen FROM memory_quality_alarms WHERE binding_id=$1 AND active ORDER BY code LIMIT 50")
+        let (learning_waiting, oldest_learning, expired, missed): (i64, Option<OffsetDateTime>, i64, i64) = sqlx::query_as(&format!(
+            "SELECT count(*) FILTER (WHERE state='pending'),min(created_at) FILTER (WHERE state='pending'),
+                    count(*) FILTER (WHERE state='abandoned'),
+                    count(*) FILTER (WHERE state='abandoned' AND kind='memory.consolidate'
+                      AND NOT EXISTS (SELECT FROM memory_jobs j WHERE j.binding_id=q.binding_id AND j.kind=q.kind
+                        AND j.state='succeeded' AND j.reference->'sources' @> (q.reference->'sources'))
+                      AND {})
+             FROM memory_learning_queue q WHERE binding_id=$1
+               AND (state='pending' OR (state='abandoned' AND payload->>'abandon_reason'='expired'))",
+            crate::memory::jobs::learning::CAPTURE_CONTENT_RETAINED,
+        )).bind(binding).fetch_one(&mut *a.tx).await?;
+        let overdue_index:i64=sqlx::query_scalar(
+            "SELECT count(*) FROM memory_embedding_pending q JOIN memory_item_versions v
+               ON v.binding_id=q.binding_id AND v.id=q.item_id
+             WHERE q.binding_id=$1 AND v.sensitivity=ANY($2) AND q.state IN ('pending','queued','failed')
+               AND q.first_pending_at<now()-interval '1 day'")
+            .bind(binding).bind(&scope.sensitivities).fetch_one(&mut *a.tx).await?;
+        let mut alarms: Vec<(String, OffsetDateTime)> = sqlx::query_as("SELECT code,first_seen FROM memory_quality_alarms WHERE binding_id=$1 AND active ORDER BY code LIMIT 50")
             .bind(binding).fetch_all(&mut *a.tx).await?;
+        // Reconcile only the affected active alarms between scheduled sweeps.
+        use crate::memory::quality::Quality;
+        let enabled: bool =
+            sqlx::query_scalar("SELECT enabled FROM memory_usefulness_grading WHERE singleton")
+                .fetch_one(&mut *a.tx)
+                .await?;
+        if alarms.iter().any(|(code, _)| {
+            matches!(
+                code.as_str(),
+                "injection_low_precision" | "retrieval_no_data"
+            )
+        }) {
+            // Without an answer in time, the stored alarms stand.
+            if let Some((low, missing)) =
+                Quality::evidence_alarms_in_time(&mut a.tx, binding, now).await?
+            {
+                alarms.retain(|(code, _)| match code.as_str() {
+                    "injection_low_precision" => low,
+                    "retrieval_no_data" => missing,
+                    _ => true,
+                });
+            }
+        }
+        if alarms
+            .iter()
+            .any(|(code, _)| code == "background_model_stalled")
+            && Quality::background_status(&mut a.tx, binding).await?["stalled"] != true
+        {
+            alarms.retain(|(code, _)| code != "background_model_stalled");
+        }
+        alarms.retain(|(code, _)| match code.as_str() {
+            "usefulness_judge_stalled" | "judge_latency_over_one_hour" => enabled,
+            "retrieval_insufficient_cases" => false,
+            _ => true,
+        });
         let judging = judging::status(&mut a.tx, scope).await?;
         let corpus = corpus(&mut a.tx, scope).await?;
+        let refused = refusals::current(&mut a.tx, scope.tenant_id).await?;
         a.commit().await?;
 
         let mut reasons = vec![];
@@ -171,6 +224,15 @@ impl Health {
             });
         }
         components.insert("save_judging".into(), judging);
+        if let Some(first) = refused.first() {
+            reasons.push(Reason {
+                code: "memory_provider_refused",
+                component: "providers",
+                observed_at: Some(first.since),
+                message: refusals::message(&refused),
+            });
+        }
+        components.insert("providers".into(), refusals::component(&refused));
 
         let worker_alive =
             worker.is_some_and(|t| now - t <= time::Duration::seconds(WORKER_LIVENESS_SECONDS));
@@ -193,14 +255,14 @@ impl Health {
             .flatten()
             .min();
         let warmed = first_seen.is_some_and(|t| now - t >= window);
-        let silent = warmed && injections == 0;
+        let silent = warmed && lookups == 0;
         let traffic = if fence.mode == Mode::Off {
             "disabled"
         } else if silent && activity > 0 {
             "dead"
         } else if silent {
             "stale"
-        } else if injections == 0 {
+        } else if lookups == 0 {
             "warming_up"
         } else {
             "healthy"
@@ -209,6 +271,7 @@ impl Health {
             "traffic".into(),
             json!({
                 "status": traffic,
+                "lookups_in_window":lookups,
                 "injections_in_window": injections,
                 "activity_in_window": activity,
                 "last_injection_at": at(last_injection),
@@ -222,13 +285,13 @@ impl Health {
                 code: "memory_traffic_dead",
                 component: "traffic",
                 observed_at: last_activity,
-                message: format!("No memory recall was delivered for {stale_after_hours} hours while {activity} captured session update(s) were recorded."),
+                message: format!("No memory lookup was recorded for {stale_after_hours} hours while {activity} captured session update(s) were recorded."),
             }),
             "stale" => reasons.push(Reason {
                 code: "memory_traffic_stale",
                 component: "traffic",
-                observed_at: last_injection,
-                message: format!("No memory recall was delivered for {stale_after_hours} hours."),
+                observed_at: last_lookup,
+                message: format!("No memory lookup was recorded for {stale_after_hours} hours."),
             }),
             _ => {}
         }
@@ -262,15 +325,26 @@ impl Health {
         components.insert(
             "pipeline".into(),
             json!({
-                "status": if failed > 0 {"degraded"} else {"healthy"},
+                "status": if failed > 0 || missed > 0 {"degraded"} else {"healthy"},
                 "queued_jobs": queued,
                 "running_jobs": running,
                 "failed_jobs_in_window": failed,
                 "failure_window_hours": JOB_FAILURE_WINDOW_HOURS,
                 "learning_waiting": learning_waiting,
+                "learning_expired":expired,
+                "expired_captures_unsaved":missed,
+                "index_over_one_day":overdue_index,
                 "oldest_learning_waiting_at": at(oldest_learning),
             }),
         );
+        if missed > 0 {
+            reasons.push(Reason {
+                code: "memory_capture_expired",
+                component: "pipeline",
+                observed_at: None,
+                message: format!("{missed} expired capture(s) have no successful consolidation."),
+            });
+        }
         if failed > 0 {
             reasons.push(Reason {
                 code: "memory_jobs_failed",
@@ -283,7 +357,7 @@ impl Health {
         }
         components.insert(
             "quality".into(),
-            json!({"status": if alarms.is_empty() {"healthy"} else {"degraded"}, "active_alarms": alarms.len()}),
+            json!({"status": if alarms.is_empty() {"healthy"} else {"degraded"}, "active_alarms": alarms.len(),"checker_enabled":enabled,"usefulness_judge":if enabled {"enabled"} else {"disabled"}}),
         );
         for (code, first) in &alarms {
             reasons.push(Reason {
@@ -328,6 +402,7 @@ impl Health {
             "components": components,
             "silence": {
                 "window_hours": stale_after_hours,
+                "lookups_in_window":lookups,
                 "injections_in_window": injections,
                 "activity_in_window": activity,
                 "last_injection_at": at(last_injection),

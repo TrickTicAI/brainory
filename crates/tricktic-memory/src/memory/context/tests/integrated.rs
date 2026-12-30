@@ -1,7 +1,7 @@
 use super::*;
 use crate::memory::store::items::Edit;
 
-async fn request(f: &Fixture) -> ComposeRequest {
+pub(super) async fn request(f: &Fixture) -> ComposeRequest {
     let mut q = f.request();
     let observation = f.observation();
     let source = f.source(observation.clone()).await;
@@ -364,8 +364,37 @@ async fn transport_commits_standing_once_and_replays_the_same_pack() {
         .contains("fathoms"));
 }
 
+async fn show_direct(f: &Fixture, key: &str) -> TaskContextPack {
+    let q = request(f).await;
+    let pack = f
+        .context
+        .compose(&f.scope, &f.fence, key, q.clone())
+        .await
+        .unwrap();
+    let c = pack.recall_composition.as_ref().unwrap();
+    let item = &c["items"][0];
+    assert!(c["text"]
+        .as_str()
+        .unwrap()
+        .contains(item["injection_text"].as_str().unwrap()));
+    let claim = json!([{"id":item["id"],"revision":item["revision"],"section":"task"}]);
+    let body = json!({"pack_id":pack.pack_id,"source_id":q.source_id,"observation_id":q.observation_id,"surface":"prompt","sequence":1});
+    for _ in 0..2 {
+        f.context
+            .deliver_output(
+                &f.scope,
+                &f.fence,
+                serde_json::from_value(body.clone()).unwrap(),
+                Some(serde_json::from_value(claim.clone()).unwrap()),
+            )
+            .await
+            .unwrap();
+    }
+    pack
+}
+
 #[tokio::test]
-async fn integrated_repeat_recall_feedback_does_not_invalidate_own_pack() {
+async fn integrated_repeated_memory_keeps_its_own_pack_and_stores_no_repeat() {
     let mut f = fixture().await;
     f.record.title = "Build the seasonal dashboard".into();
     f.record.summary = "Build the seasonal dashboard".into();
@@ -375,17 +404,8 @@ async fn integrated_repeat_recall_feedback_does_not_invalidate_own_pack() {
         .bind(f.scope.binding_id).execute(&f.pool).await.unwrap();
     f.fence.mode = Mode::Learn;
     f.fence.policy_epochs = vec![2, 1, 1];
-    let first = request(&f).await;
-    f.context
-        .compose(&f.scope, &f.fence, "first-session", first)
-        .await
-        .unwrap();
-    let second = request(&f).await;
-    let pack = f
-        .context
-        .compose(&f.scope, &f.fence, "second-session", second)
-        .await
-        .unwrap();
+    show_direct(&f, "first-session").await;
+    let pack = show_direct(&f, "second-session").await;
     assert!(pack.recall_composition.unwrap()["memory_item_ids"]
         .as_array()
         .unwrap()
@@ -397,7 +417,18 @@ async fn integrated_repeat_recall_feedback_does_not_invalidate_own_pack() {
     .fetch_one(&f.pool)
     .await
     .unwrap();
-    assert_eq!(feedback, 1, "one real retrieval, no conflict-driven replay");
+    assert_eq!(feedback, 0, "a confirmed pack stores no repeat record");
+    let confirmed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM memory_retrieval_receipts WHERE binding_id=$1 AND confirmed_at IS NOT NULL",
+    )
+    .bind(f.scope.binding_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        confirmed, 2,
+        "one real retrieval each, no conflict-driven replay"
+    );
 }
 
 struct Script(std::sync::Mutex<std::collections::VecDeque<Value>>);
@@ -419,9 +450,9 @@ impl crate::memory::ports::Model for Script {
 #[tokio::test]
 async fn integrated_researcher_search_repeat_recall_keeps_its_own_pack() {
     // EX-158 ninth workflow: the researcher's own search re-selected a record
-    // another session had recalled. Its repeat-recall feedback advanced the
+    // another session had recalled. The repeat record of that time advanced the
     // snapshot, composition reported a conflict, the retry deduplicated the
-    // research and the agent got an empty pack.
+    // research and the agent got an empty pack. EX-293 removed that record.
     let mut f = fixture().await;
     f.record.title = "Build the seasonal dashboard".into();
     f.record.summary = "Build the seasonal dashboard".into();
@@ -432,10 +463,7 @@ async fn integrated_researcher_search_repeat_recall_keeps_its_own_pack() {
     f.fence.mode = Mode::Learn;
     f.fence.policy_epochs = vec![2, 1, 1];
     // An earlier session recalls the record directly.
-    f.context
-        .compose(&f.scope, &f.fence, "earlier-session", request(&f).await)
-        .await
-        .unwrap();
+    show_direct(&f, "earlier-session").await;
     // A new session's task misses it directly; the researcher finds it.
     let mut q = request(&f).await;
     q.subject = TaskContextSubject::FreeText {
@@ -471,10 +499,7 @@ async fn integrated_researcher_search_repeat_recall_keeps_its_own_pack() {
     .fetch_one(&f.pool)
     .await
     .unwrap();
-    assert_eq!(
-        feedback, 1,
-        "the researcher search advanced the snapshot itself"
-    );
+    assert_eq!(feedback, 0, "the researcher search stores no repeat record");
 }
 
 #[tokio::test]
@@ -492,10 +517,7 @@ async fn transport_delivers_a_pack_whose_researcher_search_advanced_the_snapshot
         .bind(f.scope.binding_id).execute(&f.pool).await.unwrap();
     f.fence.mode = Mode::Learn;
     f.fence.policy_epochs = vec![2, 1, 1];
-    f.context
-        .compose(&f.scope, &f.fence, "earlier-session", request(&f).await)
-        .await
-        .unwrap();
+    show_direct(&f, "earlier-session").await;
     let mut q = request(&f).await;
     q.subject = TaskContextSubject::FreeText {
         text: "Prepare quasar rollout".into(),

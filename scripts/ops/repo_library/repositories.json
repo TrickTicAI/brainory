@@ -1,5 +1,5 @@
 {
-  "budgets_microusd": {"ex-246": 3000000},
+  "budgets_microusd": {"ex-246": 3000000, "ex-251": 500000, "ex-258": 500000},
   "repositories": [
     {"project": "tricktic-memory", "owner": "TrickTicAI"},
     {"project": "example-project", "owner": "trickticai", "aliases": ["ade"]},
@@ -8,6 +8,9 @@
     {"project": "tricktic-games", "owner": "TrickTicAI", "checkout": "games", "aliases": ["games"], "embedding_group": "ex-246"},
     {"project": "tricktic-courses", "owner": "TrickTicAI", "checkout": "courses", "aliases": ["courses"], "embedding_group": "ex-246"},
     {"project": "client-site", "owner": "TrickTicAI", "embedding_group": "ex-246"},
-    {"project": "landing-page-foundation-", "owner": "trickticai", "checkout": "landing-page-foundation", "embedding_group": "ex-246"}
+    {"project": "landing-page-foundation-", "owner": "trickticai", "checkout": "landing-page-foundation", "embedding_group": "ex-246"},
+    {"project": "metrix-writer", "owner": "trickticai", "embedding_group": "ex-251"},
+    {"project": "djob", "owner": "TrickTicAI", "embedding_group": "ex-258"},
+    {"project": "agent-tools", "owner": "TrickTicAI", "embedding_group": "ex-258"}
   ]
 }

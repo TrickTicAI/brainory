@@ -97,6 +97,7 @@ pub(super) fn decode(m: &Model, input: &Value, body: &[u8]) -> Result<adapters::
         observed_model: model.into(),
         // OpenRouter does not attest weights. This is the reviewed assignment
         // receipt, not a fabricated upstream immutable model-version receipt.
+        billed_tokens: None,
         observed_revision: m.model_revision.clone(),
         cost,
     })

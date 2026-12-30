@@ -254,7 +254,7 @@ pub(in crate::memory) async fn publish_as(
     insert(tx, r, &item, &evidence).await?;
     finish(tx,r,c,"promoted",Some(&item.id),json!({"policy":POLICY,"quality":c.proposal.record.metadata["independent_quality"],"owner_approved":false,"reason":if trusted{"quality_approved"}else{"midband_ttl_promoted"},"trusted":trusted})).await
 }
-fn now_after(t: Option<&Record>) -> jobs::Result<OffsetDateTime> {
+pub(super) fn now_after(t: Option<&Record>) -> jobs::Result<OffsetDateTime> {
     let mut now = OffsetDateTime::now_utc();
     if let Some(t) = t {
         now = now.max(
@@ -322,7 +322,7 @@ pub(in crate::memory) async fn current_target(
         .bind(r.scope.tenant_id).bind(r.scope.binding_id).bind(&t.id).bind(t.revision).bind(&r.scope.sensitivities).fetch_optional(&mut **tx).await?;
     Ok(value.map(serde_json::from_value).transpose()?)
 }
-async fn sources_of(
+pub(super) async fn sources_of(
     tx: &mut Transaction<'static, Postgres>,
     r: &Reference,
     id: &str,
@@ -336,9 +336,22 @@ async fn sources_of(
         .map(serde_json::from_value)
         .collect::<std::result::Result<Vec<_>, _>>()?)
 }
+/// One memory version holds at most this many sources.
+pub(super) const MAX_SOURCES: usize = 200;
+/// Whether a successor can carry every source of `target` and the proposal's.
+pub(super) async fn successor_fits(
+    tx: &mut Transaction<'static, Postgres>,
+    r: &Reference,
+    c: &Candidate,
+    target: &Record,
+) -> jobs::Result<bool> {
+    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM memory_item_sources WHERE tenant_id=$1 AND item_id=$2 AND payload IS NOT NULL")
+        .bind(r.scope.tenant_id).bind(&target.id).fetch_one(&mut **tx).await?;
+    Ok(held as usize + c.proposal.sources.len() <= MAX_SOURCES)
+}
 /// Retire `before` behind `after`, a retained successor: history is never
 /// rewritten, so the replaced version stays readable and restorable.
-async fn succeed(
+pub(super) async fn succeed(
     tx: &mut Transaction<'static, Postgres>,
     r: &Reference,
     before: &Record,

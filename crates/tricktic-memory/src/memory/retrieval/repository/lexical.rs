@@ -8,9 +8,11 @@ pub(super) async fn rank(
     repositories: &str,
     code_question: bool,
 ) -> sqlx::Result<HashMap<i64, f64>> {
+    // Ordering on the FTS5 rank column lets it serve these limited shortlists
+    // directly, with the same field weights used for file and section matches.
     let files: Vec<(String, String)> = sqlx::query_as(
-        "SELECT repo,path FROM documents WHERE documents MATCH ? AND repo IN
-         (SELECT value FROM json_each(?)) ORDER BY bm25(documents,0,4,2,1) LIMIT 20",
+        "SELECT repo,path FROM documents WHERE documents MATCH ? AND rank MATCH 'bm25(0,4,2,1)' AND repo IN
+         (SELECT value FROM json_each(?)) ORDER BY rank LIMIT 20",
     )
     .bind(expression)
     .bind(repositories)
@@ -22,8 +24,8 @@ pub(super) async fn rank(
         .map(|(rank, file)| (file, rank))
         .collect();
     let sections: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT repo,path,section FROM sections WHERE sections MATCH ? AND repo IN
-         (SELECT value FROM json_each(?)) ORDER BY bm25(sections,0,3,6,1) LIMIT 32",
+        "SELECT repo,path,section FROM sections WHERE sections MATCH ? AND rank MATCH 'bm25(0,3,6,1)' AND repo IN
+         (SELECT value FROM json_each(?)) ORDER BY rank LIMIT 32",
     )
     .bind(expression)
     .bind(repositories)
@@ -35,28 +37,29 @@ pub(super) async fn rank(
         .enumerate()
         .map(|(i, key)| (key, i))
         .collect();
+    // Both shortlists use the same FTS score. Materialize only the row ID and
+    // score. Resolve the shortlisted sections through the file index once.
     let mut hits: Vec<(i64, String, String, String, f64)> = sqlx::query_as(
-        "SELECT p.id,p.repo,p.path,p.section,bm25(terms,3,6,1) AS cost FROM terms
-         JOIN passages p ON p.id=terms.rowid WHERE terms MATCH ?
-         AND p.repo IN (SELECT value FROM json_each(?)) ORDER BY cost,p.id LIMIT 256",
+        "WITH matched AS MATERIALIZED (
+             SELECT p.id,bm25(terms,3,6,1) AS cost FROM terms
+             JOIN passages p ON p.id=terms.rowid WHERE terms MATCH ?
+             AND p.repo IN (SELECT value FROM json_each(?))
+         ), strongest AS (
+             SELECT id,cost FROM matched ORDER BY cost,id LIMIT 256
+         ), section_hits AS (
+             SELECT id,cost FROM matched WHERE id IN (
+                 SELECT p.id FROM json_each(?) s JOIN passages p
+                   ON p.repo=s.value->>0 AND p.path=s.value->>1 AND p.section=s.value->>2
+             ) ORDER BY cost,id LIMIT 128
+         ), shortlist AS (
+             SELECT id,cost FROM strongest UNION ALL SELECT id,cost FROM section_hits
+         ) SELECT p.id,p.repo,p.path,p.section,s.cost FROM shortlist s JOIN passages p ON p.id=s.id",
     )
     .bind(expression)
     .bind(repositories)
-    .fetch_all(&mut *db)
-    .await?;
-    // A whole section may answer a question using words spread across several
-    // chunks. Include its strongest individual passages even when they did
-    // not make the global passage shortlist.
-    let extra: Vec<(i64, String, String, String, f64)> = sqlx::query_as(
-        "SELECT p.id,p.repo,p.path,p.section,bm25(terms,3,6,1) AS cost FROM terms
-         JOIN passages p ON p.id=terms.rowid WHERE terms MATCH ? AND (p.repo,p.path,p.section) IN
-         (SELECT value->>0,value->>1,value->>2 FROM json_each(?)) ORDER BY cost,p.id LIMIT 128",
-    )
-    .bind(expression)
     .bind(selected)
     .fetch_all(&mut *db)
     .await?;
-    hits.extend(extra);
     hits.sort_unstable_by(|a, b| a.4.total_cmp(&b.4).then(a.0.cmp(&b.0)));
     hits.dedup_by_key(|r| r.0);
     let best_cost = hits.first().map_or(1.0, |r| r.4.abs().max(1e-9));

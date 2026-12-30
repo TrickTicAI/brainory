@@ -129,28 +129,39 @@ mod tests {
     use sqlx::Connection;
 
     #[tokio::test]
-    async fn vector_cursor_scores_late_rows_and_breaks_ties_by_id() {
+    async fn vector_cursor_scores_late_rows_and_breaks_ties_by_id_in_one_scan() {
         let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
         // The repository index can return rows in path order. Higher IDs
         // arrive first within a tie, and the best scores lie beyond row 512.
         sqlx::raw_sql(
             "CREATE TABLE passages(id INTEGER PRIMARY KEY, repo TEXT, path TEXT, embedding BLOB);
              CREATE INDEX passage_files ON passages(repo,path);
-             WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<640)
+             WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<8192)
              INSERT INTO passages SELECT i,CASE WHEN i%7=0 THEN 'hidden' ELSE 'allowed' END,
-                 printf('%04d',640-i),CASE WHEN i>512 THEN x'7f' ELSE x'80' END FROM n;
+                 printf('%04d',8192-i),CASE WHEN i>8000 THEN x'7f' ELSE x'80' END FROM n;
              INSERT INTO passages VALUES(-1,'allowed','first',x'7f');",
         )
         .execute(&mut db)
         .await
         .unwrap();
+        // Bound SQLite VM work independently of host speed. One cursor has
+        // ample room; repeatedly sorting the remaining rows for 512-ID pages
+        // exhausts the budget before reaching the best matches.
+        let mut thousands_of_ops = 0;
+        db.lock_handle()
+            .await
+            .unwrap()
+            .set_progress_handler(1000, move || {
+                thousands_of_ops += 1;
+                thousands_of_ops <= 350
+            });
         let mut ranks = HashMap::new();
         blend(&mut db, r#"["allowed"]"#, Some(&[1.0]), &mut ranks)
             .await
             .unwrap();
         let mut ranked: Vec<_> = ranks.into_iter().collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let expected: Vec<_> = (513..=640).filter(|id| id % 7 != 0).take(96).collect();
+        let expected: Vec<_> = (8001..=8192).filter(|id| id % 7 != 0).take(96).collect();
         assert_eq!(ranked.len(), expected.len());
         for ((id, score), (rank, expected_id)) in
             ranked.into_iter().zip(expected.into_iter().enumerate())

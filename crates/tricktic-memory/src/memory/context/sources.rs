@@ -1,5 +1,10 @@
 use super::*;
-use crate::memory::domain::{policy, Record};
+use crate::memory::{
+    domain::{policy, Record},
+    store::items::{Stored, VISIBLE},
+};
+use sqlx::FromRow;
+use std::collections::HashMap;
 pub(super) async fn workspace(
     a: &mut Access,
     source: Uuid,
@@ -30,21 +35,72 @@ pub(super) async fn workspace(
         },
     ))
 }
+/// These memories as `Access::stored` reads one, each with the incarnations of its
+/// sources in the order of their ids. One that may not be read is missing.
+pub(super) async fn stored(
+    a: &mut Access,
+    ids: &[&str],
+) -> Result<HashMap<String, (Stored, Vec<Uuid>)>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    sqlx::query(&format!(
+        "SELECT v.*,ARRAY(SELECT s.incarnation_id FROM memory_item_sources s WHERE s.tenant_id=$1
+          AND s.item_id=v.id AND s.payload IS NOT NULL ORDER BY s.id) AS incarnations
+         FROM ({VISIBLE} AND v.id=ANY($4)) v"
+    ))
+    .bind(a.scope.tenant_id)
+    .bind(a.scope.binding_id)
+    .bind(&a.scope.sensitivities)
+    .bind(ids)
+    .fetch_all(&mut *a.tx)
+    .await?
+    .iter()
+    .map(|row| {
+        let stored = Stored::from_row(row)?;
+        Ok((stored.id.clone(), (stored, row.try_get("incarnations")?)))
+    })
+    .collect()
+}
+
 pub(super) async fn validate(a: &mut Access, refs: &[SourceRef], q: &ComposeRequest) -> Result<()> {
     crate::memory::clients::recall_policy::authorize_composition(a, q).await?;
     bounded::state::current(a, q).await?;
-    for source in refs {
-        let fenced:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_item_erasure_fences WHERE tenant_id=$1 AND (lineage_id=$2 OR source_incarnation=$3))").bind(a.scope.tenant_id).bind(source.lineage).bind(source.incarnation).fetch_one(&mut *a.tx).await?;
+    // Everything that is one read per memory comes in two statements, whatever
+    // their number (EX-295). The checks stay in the order of the sources.
+    let checked: Vec<(bool, bool)> = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM memory_item_erasure_fences WHERE tenant_id=$1 AND (lineage_id=r.lineage OR source_incarnation=r.incarnation)),
+          r.family='items' AND EXISTS(SELECT 1 FROM memory_item_sources WHERE tenant_id=$1 AND item_id=r.id AND incarnation_id=r.incarnation AND payload IS NOT NULL AND coalesce(payload->>'revoked','false')<>'true' AND coalesce(payload->'metadata'->>'revoked','false')<>'true' AND payload->>'deleted_at' IS NULL AND payload->'metadata'->>'deleted_at' IS NULL)
+         FROM unnest($2::text[],$3::text[],$4::uuid[],$5::uuid[]) WITH ORDINALITY r(family,id,lineage,incarnation,n) ORDER BY r.n",
+    )
+    .bind(a.scope.tenant_id)
+    .bind(refs.iter().map(|r| r.family.as_str()).collect::<Vec<_>>())
+    .bind(refs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>())
+    .bind(refs.iter().map(|r| r.lineage).collect::<Vec<_>>())
+    .bind(refs.iter().map(|r| r.incarnation).collect::<Vec<_>>())
+    .fetch_all(&mut *a.tx)
+    .await?;
+    if checked.len() != refs.len() {
+        return Err(Error::Unavailable);
+    }
+    let items: Vec<&str> = refs
+        .iter()
+        .filter(|r| r.family == "items")
+        .map(|r| r.id.as_str())
+        .collect();
+    let stored = stored(a, &items).await?;
+    let mut observed = None;
+    for (source, (fenced, included)) in refs.iter().zip(checked) {
         if fenced {
             return Err(Error::NotFound);
         }
         match source.family.as_str() {
             "items" => {
-                let row = a.stored(&source.id).await?;
+                let (row, _) = stored.get(&source.id).ok_or(Error::NotFound)?;
                 if row.lineage_id != source.lineage || row.revision != source.revision {
                     return Err(Error::Conflict);
                 }
-                let r: Record = serde_json::from_value(row.payload)?;
+                let r: Record = serde_json::from_value(row.payload.clone())?;
                 a.authorize_record(&r)?;
                 if let crate::memory::domain::Applicability::BusinessContext { scope } =
                     &r.applicability
@@ -57,7 +113,11 @@ pub(super) async fn validate(a: &mut Access, refs: &[SourceRef], q: &ComposeRequ
                     return Err(Error::NotFound);
                 }
                 let workspace_id = if let (Some(id), Some(o)) = (q.source_id, q.observation_id) {
-                    Some(workspace(a, id, o).await?.0.workspace_id)
+                    // Its row stays locked until this access ends.
+                    if observed.is_none() {
+                        observed = Some(workspace(a, id, o).await?.0.workspace_id);
+                    }
+                    observed
                 } else {
                     None
                 };
@@ -77,8 +137,7 @@ pub(super) async fn validate(a: &mut Access, refs: &[SourceRef], q: &ComposeRequ
                 ) {
                     return Err(Error::NotFound);
                 }
-                let inc:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_item_sources WHERE tenant_id=$1 AND item_id=$2 AND incarnation_id=$3 AND payload IS NOT NULL AND coalesce(payload->>'revoked','false')<>'true' AND coalesce(payload->'metadata'->>'revoked','false')<>'true' AND payload->>'deleted_at' IS NULL AND payload->'metadata'->>'deleted_at' IS NULL)").bind(a.scope.tenant_id).bind(&source.id).bind(source.incarnation).fetch_one(&mut *a.tx).await?;
-                if !inc {
+                if !included {
                     return Err(Error::NotFound);
                 }
             }
@@ -128,6 +187,16 @@ pub(super) async fn load_pack(
     pack_id: &str,
     historical: bool,
 ) -> Result<(Uuid, Option<PackCopy>)> {
+    load_pack_at(a, pack_id, historical, None).await
+}
+/// `still` is the project's number under which what the pack rests on was just
+/// found unchanged, when that is not the number it was stored with.
+pub(super) async fn load_pack_at(
+    a: &mut Access,
+    pack_id: &str,
+    historical: bool,
+    still: Option<i64>,
+) -> Result<(Uuid, Option<PackCopy>)> {
     let row=sqlx::query("SELECT * FROM memory_context_packs WHERE pack_id=$1 AND binding_id=$2 AND actor_id=$3 FOR SHARE").bind(pack_id).bind(a.scope.binding_id).bind(a.scope.actor_id).fetch_optional(&mut *a.tx).await?.ok_or(Error::NotFound)?;
     let id = row.try_get("id")?;
     let erased:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_item_erasure_fences e WHERE e.tenant_id=$1 AND (e.lineage_id=ANY($2) OR e.source_incarnation=ANY($3)))").bind(a.scope.tenant_id).bind(row.try_get::<Vec<Uuid>,_>("lineages")?).bind(row.try_get::<Vec<Uuid>,_>("incarnations")?).fetch_one(&mut *a.tx).await?;
@@ -154,7 +223,7 @@ pub(super) async fn load_pack(
     let refs: Vec<SourceRef> = serde_json::from_value(row.try_get::<Value, _>("sources")?)?;
     let current = row.try_get::<Value, _>("scope")? == json!(a.scope)
         && row.try_get::<Value, _>("fence")? == json!(a.fence)
-        && row.try_get::<i64, _>("source_revision")? == a.snapshot
+        && (still == Some(a.snapshot) || row.try_get::<i64, _>("source_revision")? == a.snapshot)
         && row.try_get::<time::OffsetDateTime, _>("expires_at")? > time::OffsetDateTime::now_utc();
 
     let mut source_current = true;

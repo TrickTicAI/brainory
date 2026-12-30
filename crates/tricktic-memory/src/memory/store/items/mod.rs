@@ -15,9 +15,11 @@ use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 
 mod access;
+mod deadlock;
 pub(in crate::memory) use access::{
     recheck_grant, validate_secondary_learning, validate_secondary_management,
 };
+pub(in crate::memory) use deadlock::once_more_after_deadlock;
 mod dispatch;
 mod durable;
 mod effects;
@@ -94,6 +96,7 @@ pub enum Error {
 }
 impl From<sqlx::Error> for Error {
     fn from(e: sqlx::Error) -> Self {
+        deadlock::note(&e);
         if e.as_database_error()
             .is_some_and(|d| d.is_unique_violation())
         {
@@ -155,8 +158,6 @@ pub(in crate::memory) enum AccessPurpose {
     SelectionRead,
     /// The bounded DB-only handler commit, including read-only replay jobs.
     JobCommit,
-    /// Recall that may publish repeat-session learning and advance the snapshot.
-    RecallFeedback,
     ClosedFleetPreparation,
     ClosedImport,
     ClosedAgentMetadata {
@@ -169,11 +170,7 @@ impl AccessPurpose {
     fn ordinary(self) -> bool {
         matches!(
             self,
-            Self::Ordinary
-                | Self::JobAdmission
-                | Self::SelectionRead
-                | Self::JobCommit
-                | Self::RecallFeedback
+            Self::Ordinary | Self::JobAdmission | Self::SelectionRead | Self::JobCommit
         )
     }
 }

@@ -1,7 +1,30 @@
 use super::*;
 use crate::memory::{reference::parser as index, retrieval::rank};
 use std::collections::{BTreeMap, BTreeSet};
+/// The published index and the observed commits it is compared with. The entries
+/// of an index never change; a new one has a new id.
+#[derive(PartialEq)]
+pub(super) struct Published {
+    id: Uuid,
+    observed: Option<Value>,
+    available: bool,
+}
+fn mark(row: &sqlx::postgres::PgRow) -> Result<Published> {
+    Ok(Published {
+        id: row.try_get("id")?,
+        observed: row.try_get("observed")?,
+        available: row.try_get("observed_available")?,
+    })
+}
+async fn index_row(a: &mut Access, q: &ComposeRequest) -> Result<Option<sqlx::postgres::PgRow>> {
+    Ok(sqlx::query(&format!("SELECT p.id,p.commits,p.indexed_at,p.sections,p.source_revision,p.lineage,p.incarnation,s.id AS source_id,s.observed,s.observed_available,s.observed_at>clock_timestamp()-interval '120 seconds' AS recent {} AND p.published FOR SHARE OF p,s",crate::memory::reference::family::VISIBLE))
+        .bind(a.scope.binding_id).bind(a.scope.tenant_id).bind(a.scope.repository_id).bind(if q.allowed_sensitivities.is_empty() { &a.scope.sensitivities } else { &q.allowed_sensitivities }).fetch_optional(&mut *a.tx).await?)
+}
+pub(super) async fn published(a: &mut Access, q: &ComposeRequest) -> Result<Option<Published>> {
+    index_row(a, q).await?.as_ref().map(mark).transpose()
+}
 pub(super) struct ReferenceInput {
+    pub published: Option<Published>,
     pub snapshot: TaskContextReferenceSnapshotInput,
     pub source: Option<SourceRef>,
     pub candidates: Vec<TaskContextReferenceCandidate>,
@@ -21,10 +44,10 @@ pub(super) async fn reference_input(
         freshness_state: ReferenceFreshnessState::Unavailable,
         section_states: BTreeMap::new(),
     };
-    let row=sqlx::query(&format!("SELECT p.id,p.commits,p.indexed_at,p.sections,p.source_revision,p.lineage,p.incarnation,s.id AS source_id,s.observed,s.observed_available,s.observed_at>clock_timestamp()-interval '120 seconds' AS recent {} AND p.published FOR SHARE OF p,s",crate::memory::reference::family::VISIBLE))
-        .bind(a.scope.binding_id).bind(a.scope.tenant_id).bind(a.scope.repository_id).bind(if q.allowed_sensitivities.is_empty() { &a.scope.sensitivities } else { &q.allowed_sensitivities }).fetch_optional(&mut *a.tx).await?;
+    let row = index_row(a, q).await?;
     let Some(row) = row else {
         return Ok(ReferenceInput {
+            published: None,
             snapshot: input,
             source: None,
             candidates: vec![],
@@ -175,6 +198,7 @@ pub(super) async fn reference_input(
         }
     }
     Ok(ReferenceInput {
+        published: Some(mark(&row)?),
         snapshot: input,
         source: Some(source),
         candidates,

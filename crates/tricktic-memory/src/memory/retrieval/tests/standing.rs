@@ -475,5 +475,48 @@ async fn standing_two_long_instructions_share_one_host_brief() {
         .any(|o| o["id"] == json!(third.id) && o["reason"] == "budget"));
 }
 
+/// EX-299: a client that never showed a brief adds a random fingerprint to
+/// its next lookup (`clients/agent/host/instructions.py`). Any service version
+/// then sends the current brief, or the notice that nothing is left, once more.
+#[tokio::test]
+async fn standing_comes_once_more_with_a_fingerprint_that_matches_nothing() {
+    let f = fixture().await;
+    let current = designate(&f, f.record.clone(), "Use UTC.", "timestamps").await;
+    enable(&f).await;
+    let mut q = standing_query();
+    q.budget.max_chars = Some(4000);
+    let state = |reply: &Value| reply["standing_brief"]["state"].clone();
+    let once_more = || vec![format!("{0}{0}", Uuid::new_v4().simple())];
+    assert_eq!(state(&recall(&f, &q).await), "updated"); // Never shown.
+    assert_eq!(state(&recall(&f, &q).await), "unchanged");
+    q.instruction_fingerprints = once_more();
+    let again = recall(&f, &q).await;
+    assert_eq!(again["standing_brief"]["entries"][0]["id"], current.id);
+    assert_eq!(state(&recall(&f, &q).await), "unchanged");
+
+    // The only instruction is withdrawn and the notice is lost as well.
+    let mut replacement = current.clone();
+    replacement.extensions.remove(FIELD);
+    let edit = Edit {
+        expected_revision: current.revision,
+        replacement,
+        applicability_confirmation: None,
+    };
+    let key = Uuid::new_v4().to_string();
+    f.store
+        .edit(&f.scope, &f.fence, &current.id, Uuid::new_v4(), &key, edit)
+        .await
+        .unwrap();
+    assert_eq!(state(&recall(&f, &q).await), "updated");
+    q.instruction_fingerprints = once_more();
+    let notice = recall(&f, &q).await;
+    assert!(notice["standing_brief"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("replaces prior"));
+    assert!(!notice.to_string().contains("Use UTC."));
+    assert_eq!(state(&recall(&f, &q).await), "unchanged");
+}
+
 #[path = "standing_holdout.rs"]
 mod holdout;

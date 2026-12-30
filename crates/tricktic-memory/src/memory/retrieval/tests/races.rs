@@ -707,21 +707,22 @@ async fn second_conflict_after_ranking_only_recovers_an_unchanged_offer() {
             )
             .await;
         tokio::time::resume();
-        if change_offer {
-            assert_eq!(result.unwrap_err(), Error::Conflict);
-        } else {
-            let reply = result.unwrap();
-            assert_eq!(reply["semantic_available"], true);
-            assert!(reply["degradation"].is_null());
-            let current: i64 = sqlx::query_scalar(
-                "SELECT snapshot_revision FROM memory_item_store_state WHERE binding_id=$1",
-            )
-            .bind(f.scope.binding_id)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-            assert_eq!(reply["snapshot"]["source_revision"], current);
-        }
+        let reply = result.unwrap();
+        assert_eq!(reply["semantic_available"], true);
+        assert!(reply["degradation"].is_null());
+        let current: i64 = sqlx::query_scalar(
+            "SELECT snapshot_revision FROM memory_item_store_state WHERE binding_id=$1",
+        )
+        .bind(f.scope.binding_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(reply["snapshot"]["source_revision"], current);
+        // EX-295: a new memory never makes a recall fail. The next one has it.
+        assert!(!reply["memory_item_ids"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("mem_third")));
         assert_eq!(spy.embedding_calls.load(Ordering::SeqCst), 2);
         assert_eq!(spy.rerank_calls.load(Ordering::SeqCst), 1);
         let attempts: i32 = sqlx::query_scalar(
@@ -731,7 +732,9 @@ async fn second_conflict_after_ranking_only_recovers_an_unchanged_offer() {
         .fetch_one(&f.pool)
         .await
         .unwrap();
-        assert_eq!(attempts, 3);
+        // EX-295: a moved number alone repeats nothing. The first attempt ends
+        // with the changed model settings.
+        assert_eq!(attempts, 2);
     }
 }
 
@@ -793,7 +796,7 @@ async fn snapshot_retry_never_repeats_failed_provider_dispatch() {
 #[tokio::test]
 async fn candidate_reads_release_state_and_reject_changed_delivery_fences() {
     use crate::memory::store::items::{family::Selector, Confirmation};
-    for change in ["snapshot", "policy", "restore", "erase"] {
+    for change in ["snapshot", "corrected", "policy", "restore", "erase"] {
         let f = fixture().await;
         let selector = Selector::Item {
             id: f.record.id.clone(),
@@ -813,11 +816,18 @@ async fn candidate_reads_release_state_and_reject_changed_delivery_fences() {
             .selection_gate(&f.scope, &f.fence)
             .await
             .unwrap();
+        let number = selection.snapshot;
         let rows = f
             .retrieval
             .candidates(&mut selection, &query(), None)
             .await
             .unwrap();
+        let mut basis = super::super::store::Basis {
+            snapshot: number,
+            searched: number,
+            vector: None,
+            ranked: None,
+        };
         assert_eq!(rows.len(), 1);
         // Check the candidate's state-row lock directly while selection is open.
         // The probe's implicit transaction releases its lock before the real writer.
@@ -836,6 +846,7 @@ async fn candidate_reads_release_state_and_reject_changed_delivery_fences() {
                 writer.advance().await.unwrap();
                 writer.commit().await.unwrap();
             }
+            "corrected" => super::carried::correct(&f).await,
             "policy" => {
                 sqlx::query("UPDATE memory_item_store_state SET mode='off',policy_epochs=ARRAY[2,1,1] WHERE binding_id=$1")
                     .bind(f.scope.binding_id).execute(&f.pool).await.unwrap();
@@ -868,21 +879,83 @@ async fn candidate_reads_release_state_and_reject_changed_delivery_fences() {
             }
             _ => unreachable!(),
         }
-        assert!(
-            f.retrieval
-                .selection_finish(
-                    selection,
-                    &f.scope,
-                    &f.fence,
-                    &query(),
-                    false,
-                    Purpose::Recall,
-                    &mut false
-                )
+        let finished = f
+            .retrieval
+            .selection_finish(selection, &f.scope, &f.fence)
+            .await;
+        if matches!(change, "snapshot" | "corrected") {
+            // EX-295: only a changed candidate counts, not the moved number.
+            let mut a = finished.unwrap();
+            assert_ne!(a.snapshot, basis.snapshot);
+            let same = f
+                .retrieval
+                .carries(&mut a, &query(), Purpose::Recall, &rows, &mut basis)
                 .await
-                .is_err(),
-            "{change} must invalidate selected content"
-        );
+                .unwrap();
+            assert_eq!(same, change == "snapshot");
+            assert_eq!(basis.snapshot == a.snapshot, same);
+            if same {
+                // Delivered under the new number: the receipt names what the
+                // search read, and the older number it was read under.
+                let current = a.snapshot;
+                let result = SelectionResult {
+                    corrections: vec![],
+                    selected: vec![Ranked {
+                        id: f.record.id.clone(),
+                        revision: f.record.revision,
+                        candidate: false,
+                        lexical: 0.0,
+                        semantic: None,
+                        rerank: None,
+                        score: 0.0,
+                    }],
+                    omitted: vec![],
+                    semantic: false,
+                    degradation: None,
+                    reranking: None,
+                    automatic_gate: None,
+                    deliberate_evidence: None,
+                    jev: None,
+                    searched: Some(number),
+                    snapshot: Snapshot {
+                        scope: f.scope.clone(),
+                        query_digest: replay::query_digest(&query()).unwrap(),
+                        configuration_revision: 0,
+                        source_revision: current,
+                        build: BUILD.into(),
+                        model_space: None,
+                        policy: f.fence.clone(),
+                    },
+                };
+                let reply = f
+                    .retrieval
+                    .deliver(a, &query(), result, false, false, Purpose::Recall)
+                    .await
+                    .unwrap();
+                assert_eq!(reply["snapshot"]["source_revision"], current);
+                assert_eq!(reply["searched_source_revision"], number);
+                let (revision, selection): (i64, Value) = sqlx::query_as(
+                    "SELECT source_revision,selection FROM memory_retrieval_receipts WHERE binding_id=$1",
+                )
+                .bind(f.scope.binding_id)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+                assert_eq!(revision, current);
+                let read: Vec<_> = selection
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| (r["id"].clone(), r["revision"].clone()))
+                    .collect();
+                assert_eq!(read, [(json!(f.record.id), json!(f.record.revision))]);
+            }
+        } else {
+            assert!(
+                finished.is_err(),
+                "{change} must invalidate selected content"
+            );
+        }
         let receipts: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM memory_retrieval_receipts WHERE binding_id=$1",
         )
@@ -890,7 +963,8 @@ async fn candidate_reads_release_state_and_reject_changed_delivery_fences() {
         .fetch_one(&f.pool)
         .await
         .unwrap();
-        assert_eq!(receipts, 0);
+        // Nothing is written for a selection that did not go out.
+        assert_eq!(receipts, i64::from(change == "snapshot"), "{change}");
     }
 }
 
@@ -923,15 +997,7 @@ async fn candidate_access_cannot_commit_and_revocation_wins_readmission() {
     );
     assert!(f
         .retrieval
-        .selection_finish(
-            selection,
-            &f.scope,
-            &f.fence,
-            &query(),
-            false,
-            Purpose::Recall,
-            &mut false
-        )
+        .selection_finish(selection, &f.scope, &f.fence)
         .await
         .is_err());
     revoke.await.unwrap();

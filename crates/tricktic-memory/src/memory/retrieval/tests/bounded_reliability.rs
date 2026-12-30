@@ -51,7 +51,11 @@ async fn check_retry(automatic: bool, change_at: Stage, repeated: bool) {
                     return;
                 }
                 // The first candidate read allows a real writer to finish.
-                sqlx::query("UPDATE memory_item_store_state SET snapshot_revision=snapshot_revision+1 WHERE binding_id=$1")
+                // EX-295: a moved number alone no longer causes the second
+                // attempt whose lock is checked above, so this is a real change:
+                // a rebuilt vector. It moves the number too, through a trigger,
+                // and the memory is still delivered.
+                sqlx::query("UPDATE memory_retrieval_vectors SET embedding=ARRAY[0.99,0.1]::double precision[] WHERE tenant_id=(SELECT tenant_id FROM memory_item_versions WHERE binding_id=$1 LIMIT 1)")
                         .bind(binding).execute(&pool).await.unwrap();
             }
         }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
@@ -66,6 +70,7 @@ async fn check_retry(automatic: bool, change_at: Stage, repeated: bool) {
     tokio::time::resume();
     let reply = result.unwrap();
     assert_eq!(reply["semantic_available"], true);
+    assert!(!reply["items"].as_array().unwrap().is_empty());
     let current: i64 = sqlx::query_scalar(
         "SELECT snapshot_revision FROM memory_item_store_state WHERE binding_id=$1",
     )

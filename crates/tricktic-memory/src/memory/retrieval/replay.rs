@@ -1,5 +1,5 @@
 //! EX-CORE-23 persists reviewed cases. This seam executes retrieval only.
-pub use super::repository::replay::{replay_file_use, FileUseCase};
+pub use super::repository::replay::{replay_asked_leg, replay_file_use, AskedLeg, FileUseCase};
 use super::*;
 use sha2::{Digest, Sha256};
 pub(in crate::memory) fn query_digest(q: &Recall) -> Result<String> {

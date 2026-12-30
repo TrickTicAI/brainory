@@ -1,6 +1,9 @@
 //! Host-attested capture binding. No browser/agent route accepts this payload.
 use super::*;
-use crate::memory::{capture::attested, store::items::Access};
+use crate::memory::{
+    capture::attested,
+    store::items::{once_more_after_deadlock, Access},
+};
 pub use memory_protocol::memory::integration::AttestedWorkspace;
 
 impl Fleet {
@@ -29,13 +32,16 @@ impl Fleet {
         w: AttestedWorkspace,
     ) -> Result<Uuid> {
         validate(&w)?;
-        let mut a = self
-            .store
-            .access(s, f, "memory.manage_clients", true)
-            .await?;
-        let id = bind_admitted(&mut a, client, daemon, w).await?;
-        a.commit().await?;
-        Ok(id)
+        once_more_after_deadlock(|| async {
+            let mut a = self
+                .store
+                .access(s, f, "memory.manage_clients", true)
+                .await?;
+            let id = bind_admitted(&mut a, client, daemon, w.clone()).await?;
+            a.commit().await?;
+            Ok(id)
+        })
+        .await
     }
 }
 fn validate(w: &AttestedWorkspace) -> Result<()> {

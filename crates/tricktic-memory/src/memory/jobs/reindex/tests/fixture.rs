@@ -56,6 +56,7 @@ impl adapters::Adapter for Fake {
                 self.release.notified().await;
             }
             6 if count == 0 => return Err(adapters::Failure::NotSent),
+            8 => return Err(adapters::Failure::Unavailable),
             _ => {}
         }
         let dimensions = input["dimensions"].as_u64().unwrap() as usize;
@@ -83,6 +84,7 @@ impl adapters::Adapter for Fake {
             } else {
                 m.model.clone()
             },
+            billed_tokens: None,
             observed_revision: m.model_revision.clone(),
             cost: Cost::Observed { microusd: 7 },
         })
@@ -125,12 +127,14 @@ impl Fixture {
         .await
         .unwrap();
         let scope = Scope {
-            tenant_id: Uuid::new_v4(),
+            // Sorts after the binding: the policy rows' lock order is not the
+            // order of their ids (EX-301).
+            tenant_id: Uuid::from_u128(Uuid::new_v4().as_u128() | 1 << 127),
             actor_id: Uuid::new_v4(),
             installation_id: Uuid::new_v4(),
             authority_id: Uuid::new_v4(),
             authority_epoch: 1,
-            binding_id: Uuid::new_v4(),
+            binding_id: Uuid::from_u128(Uuid::new_v4().as_u128() & !(1 << 127)),
             binding_revision: 1,
             repository_id: Some(Uuid::new_v4()),
             scope_type: "project".into(),

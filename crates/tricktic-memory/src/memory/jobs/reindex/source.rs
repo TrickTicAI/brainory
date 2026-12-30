@@ -43,7 +43,14 @@ pub(super) async fn manifest(
     selection: &Selection,
 ) -> Result<Vec<(Source, Record)>> {
     validate_selection(selection)?;
-    let rows: Vec<Value> = sqlx::query_scalar(&format!("SELECT payload FROM ({VISIBLE} AND v.is_latest AND v.status='active' AND (cardinality($4::text[])=0 OR v.lineage_id IN (SELECT lineage_id FROM memory_item_versions WHERE tenant_id=$1 AND binding_id=$2 AND id=ANY($4::text[])))) v ORDER BY id LIMIT 10001"))
+    // Named memories are looked up by their lineage. As one condition with "or
+    // all of them", every recheck of a single memory read the whole project.
+    let named = if selection.item_ids.is_empty() {
+        "cardinality($4::text[])=0"
+    } else {
+        "v.lineage_id=ANY(ARRAY(SELECT lineage_id FROM memory_item_versions WHERE tenant_id=$1 AND binding_id=$2 AND id=ANY($4::text[])))"
+    };
+    let rows: Vec<Value> = sqlx::query_scalar(&format!("SELECT payload FROM ({VISIBLE} AND v.is_latest AND v.status='active' AND {named}) v ORDER BY id LIMIT 10001"))
         .bind(a.scope.tenant_id).bind(a.scope.binding_id).bind(&a.scope.sensitivities).bind(&selection.item_ids).fetch_all(&mut *a.tx).await?;
     if rows.len() > MAX_ITEMS {
         return Err(Error::Quota);

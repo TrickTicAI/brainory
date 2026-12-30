@@ -28,7 +28,10 @@ class State(PrivateState):
             if part.is_symlink():
                 raise ClientError("unsafe_state")
         super().__init__(directory)
-        self.db.executescript("""
+
+    def _tables(self, db):
+        super()._tables(db)
+        db.executescript("""
         CREATE TABLE IF NOT EXISTS local_retries(id TEXT PRIMARY KEY, root_id TEXT, path TEXT,
             metadata TEXT NOT NULL, created REAL NOT NULL, due REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
             UNIQUE(root_id,path));

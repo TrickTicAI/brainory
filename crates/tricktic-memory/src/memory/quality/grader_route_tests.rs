@@ -41,7 +41,7 @@ async fn seed(site: &Site, count: usize, content: &str) -> (Uuid, String) {
         .bind(handoff).bind(source).bind(admission).bind(json!({"handoff":{"summary":"Invented restore completed."}})).execute(pool).await.unwrap();
     for n in 0..count {
         let receipt = Uuid::new_v4();
-        sqlx::query("INSERT INTO memory_retrieval_receipts(id,binding_id,actor_id,purpose,source_revision,selection,learning_allowed,hook,query_text,session_id) VALUES($1,$2,$3,'recall',1,$4,true,true,$5,$6)")
+        sqlx::query("INSERT INTO memory_retrieval_receipts(id,binding_id,actor_id,purpose,source_revision,selection,learning_allowed,hook,confirmed_at,emitted_positions,query_text,session_id) VALUES($1,$2,$3,'recall',1,$4,true,true,now(),ARRAY[1],$5,$6)")
             .bind(receipt).bind(s.binding_id).bind(s.actor_id)
             .bind(json!([{"id":record.id,"revision":1}])).bind(format!("Invented request {n}"))
             .bind(session).execute(pool).await.unwrap();

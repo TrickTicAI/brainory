@@ -71,6 +71,7 @@ impl adapters::Adapter for Models {
         Ok(adapters::Reply {
             value,
             observed_model: model.model.clone(),
+            billed_tokens: None,
             observed_revision: model.model_revision.clone(),
             cost: Cost::Observed { microusd: 1 },
         })

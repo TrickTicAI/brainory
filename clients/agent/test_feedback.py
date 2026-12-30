@@ -40,6 +40,7 @@ class MarkTransports(Fixture):
         failed = self.mark(pairs[0][0], str(uuid.uuid4()))
         self.assertEqual(failed.returncode, 1)
         self.assertIn('never shown to this caller', failed.stderr)
+        self.assertIn('take the one for the label', failed.stderr)
         self.assertNotIn('Recorded', failed.stdout)
 
     def test_startup_hook_pairs_route_mcp_marks_to_their_origin(self):

@@ -432,7 +432,7 @@ async fn deliveries(
             let receipt = Uuid::new_v4();
             sqlx::query("INSERT INTO memory_item_versions(tenant_id,binding_id,id,lineage_id,revision,recorded_from,created_at,is_latest,status,sensitivity,applicability_key,payload) VALUES($1,$2,$3,$4,1,now()-interval '1 hour',now()-interval '1 hour',true,'active','normal',$5,'{\"title\":\"synthetic\"}')")
                 .bind(s.tenant_id).bind(binding).bind(&item).bind(Uuid::new_v4()).bind(Uuid::new_v4()).execute(pool).await.unwrap();
-            sqlx::query("INSERT INTO memory_retrieval_receipts(id,binding_id,actor_id,purpose,source_revision,selection,learning_allowed,hook,created_at) VALUES($1,$2,$3,'recall',1,jsonb_build_array(jsonb_build_object('id',$4::text,'revision',1)),true,true,now()-interval '1 minute')")
+            sqlx::query("INSERT INTO memory_retrieval_receipts(id,binding_id,actor_id,purpose,source_revision,selection,learning_allowed,hook,confirmed_at,emitted_positions,created_at) VALUES($1,$2,$3,'recall',1,jsonb_build_array(jsonb_build_object('id',$4::text,'revision',1)),true,true,now(),ARRAY[1],now()-interval '1 minute')")
                 .bind(receipt).bind(binding).bind(s.actor_id).bind(&item).execute(pool).await.unwrap();
             if let Some(signal) = signal {
                 let score = match *signal {

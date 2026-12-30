@@ -172,6 +172,7 @@ impl adapters::Adapter for Fake {
             } else {
                 m.model.clone()
             },
+            billed_tokens: None,
             observed_revision: m.model_revision.clone(),
             cost: if self.behavior.load(Ordering::SeqCst) == 7 {
                 Cost::Estimated { microusd: 5 }

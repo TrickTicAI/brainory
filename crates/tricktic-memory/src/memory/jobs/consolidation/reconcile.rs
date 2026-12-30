@@ -7,28 +7,34 @@ struct Considered {
     similarity: f64,
 }
 
+/// Where a word of a text counts in `similarity`, and how much.
+pub(in crate::memory) fn place(token: &str) -> (usize, f32) {
+    fn hash(t: &[u8], seed: u64) -> u64 {
+        t.iter().fold(seed, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+    let t = token.to_lowercase();
+    let index = (hash(t.as_bytes(), 0xcbf2_9ce4_8422_2325) as usize) % 256;
+    let sign = if hash(t.as_bytes(), 0x9e37_79b9_7f4a_7c15) & 1 == 0 {
+        1.0
+    } else {
+        -1.0
+    };
+    (index, sign * (1.0 + t.len().min(32) as f32 / 32.0))
+}
+
 // Metrix's explicit local hashing space: 256 dimensions, FNV-1a and signed
 // token-length weights. These vectors never share a cloud vector space.
 pub(in crate::memory) fn similarity(a: &str, b: &str) -> f64 {
     fn vector(s: &str) -> Vec<f32> {
-        fn hash(t: &[u8], seed: u64) -> u64 {
-            t.iter().fold(seed, |h, b| {
-                (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
-            })
-        }
         let mut v = vec![0.0f32; 256];
         for token in s
             .split(|c: char| !c.is_alphanumeric())
             .filter(|s| !s.is_empty())
         {
-            let t = token.to_lowercase();
-            let index = (hash(t.as_bytes(), 0xcbf2_9ce4_8422_2325) as usize) % 256;
-            let sign = if hash(t.as_bytes(), 0x9e37_79b9_7f4a_7c15) & 1 == 0 {
-                1.0
-            } else {
-                -1.0
-            };
-            v[index] += sign * (1.0 + t.len().min(32) as f32 / 32.0);
+            let (index, weight) = place(token);
+            v[index] += weight;
         }
         let norm = v.iter().map(|n| n * n).sum::<f32>().sqrt();
         if norm > 0.0 {
@@ -73,14 +79,20 @@ pub(super) async fn apply(
             && formation::eligible(&draft, &sources)
         {
             if let Some(target) = copies::confirmed(tx, r, &draft, t, Some((job, ordinal))).await? {
-                formation::reinforce(tx, r, &target, &sources, &draft.lineage_parents).await?;
+                let reason =
+                    match formation::reinforce(tx, r, &target, &sources, &draft.lineage_parents)
+                        .await?
+                    {
+                        formation::Reinforced::Attached => "equivalent_lesson",
+                        formation::Reinforced::SourceLimit => formation::SOURCE_LIMIT,
+                    };
                 return decision(
                     tx,
                     r,
                     job,
                     ordinal,
                     "noop",
-                    "equivalent_lesson",
+                    reason,
                     None,
                     Some(&target.id),
                     &json!({"fact":f,"quality":q,"sources":sources,"terminal":true}),
@@ -167,7 +179,8 @@ pub(super) async fn apply(
         cursor = Some(values.last().expect("nonempty page").try_get("id")?);
         for row in values {
             let item: Record = serde_json::from_value(row.try_get("payload")?)?;
-            if item.deleted_at.is_some()
+            if item.metadata["source"] == "owner_correction"
+                || item.deleted_at.is_some()
                 || !domain::policy::recallable(
                     &item,
                     &domain::policy::Selection {
@@ -317,7 +330,7 @@ pub(super) async fn apply(
         || redundant
         || narration
     {
-        let why = if let Some(reason) = content_rejected {
+        let mut why = if let Some(reason) = content_rejected {
             reason
         } else if redundant {
             "reflection_duplicates_source_memory"
@@ -333,7 +346,11 @@ pub(super) async fn apply(
             && formation::eligible(&draft, &sources)
         {
             if let Some(target) = &target {
-                formation::reinforce(tx, r, target, &sources, &draft.lineage_parents).await?;
+                if formation::reinforce(tx, r, target, &sources, &draft.lineage_parents).await?
+                    == formation::Reinforced::SourceLimit
+                {
+                    why = formation::SOURCE_LIMIT;
+                }
             }
         }
         return decision(tx,r,job,ordinal,"noop",why,None,target.as_ref().map(|t|t.id.as_str()),&json!({"fact":f,"quality":q,"considered":considered,"sources":sources,"terminal":true}),&parents).await;

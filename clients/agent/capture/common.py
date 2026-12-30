@@ -7,7 +7,7 @@ import re
 import stat
 import shlex
 from pathlib import Path
-from .excerpts import remember_turn
+from .excerpts import owner_request, remember_turn
 
 MAX_TRANSCRIPT_BYTES=8*1024*1024
 MAX_ITEMS=40
@@ -35,6 +35,7 @@ def _empty_capture_progress() -> dict:
         "conversation_parts": 0,
         "written": [],
         "written_sent": [],
+        "owner_history": False,
         "first_prompt": "",
         "last_prompt": "",
         "assistant_tail": "",
@@ -184,6 +185,34 @@ def _record_tool_call(effort: dict[str, int], name) -> None:
         effort["read_calls"] = min(MAX_USAGE_COUNT, effort["read_calls"] + 1)
 
 
+def upgrade_prompt_history(progress):
+    """Repair pre-filter cursors from their unsent turns, never by rewinding.
+
+    The old first/last fields may be only a 600-character prefix. Prefer
+    complete turns when available, and omit ambiguous clipped envelopes.
+    """
+    if progress.get("owner_history"):
+        return
+    turns = []
+    for role, text in progress.get("conversation") or []:
+        if role == "user":
+            text = owner_request(text)
+            if not text:
+                continue
+        turns.append([role, text])
+    progress["conversation"] = turns
+    users = [text for role, text in turns if role == "user"]
+    for field, index in (("first_prompt", 0), ("last_prompt", -1)):
+        value = progress.get(field)
+        if not isinstance(value, str) or not value:
+            continue
+        prompt = owner_request(value, clipped=len(value) == MAX_PROMPT_LEN)
+        if not prompt and users:
+            prompt = users[index]
+        progress[field] = prompt[:MAX_PROMPT_LEN]
+    progress["owner_history"] = True
+
+
 def _resume_progress(
     progress: dict | None,
     info: os.stat_result,
@@ -228,6 +257,7 @@ def _resume_progress(
     if offset == 0:
         # V1 migration and truncation both intentionally re-hash from byte zero.
         current["rolling_revision"] = ""
+    upgrade_prompt_history(current)
     current["byte_offset"] = offset
     current["file_id"] = file_id
     return current
@@ -267,10 +297,10 @@ def _bounded_jsonl_records(handle, revision, end_offset=None):
 
 
 def _remember_prompt(progress: dict, prompts: list[str], text: str) -> None:
-    if not _is_user_prompt(text):
+    clean = remember_turn(progress, "user", text)
+    if not clean:
         return
-    remember_turn(progress, "user", text)
-    bounded = text[:MAX_PROMPT_LEN]
+    bounded = clean[:MAX_PROMPT_LEN]
     progress["prompt_count"] = min(
         MAX_USAGE_COUNT, int(progress.get("prompt_count", 0)) + 1
     )

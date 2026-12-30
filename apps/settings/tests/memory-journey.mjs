@@ -11,6 +11,9 @@
 // was told may frame the site. `scripts/dev/settings_journey.py` runs both.
 import { begin as junitBegin, result as junitResult } from './junit.mjs'
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -338,7 +341,7 @@ async function main() {
       const evidence = account.locator('.memory-score-evidence')
       await evidence.getByText(/^Last \d+ days: \d+ recalled memor(y|ies) judged with a clear verdict/).waitFor()
       await evidence.getByText(/couldn't tell; those count neither way/).waitFor()
-      await evidence.getByText(/^(Automatic memory, last 7 days: \d+ shown\. Checked with a clear verdict: \d+ \(\d+% coverage\)|No memory was shown automatically)/).waitFor()
+      await evidence.getByText(/^(Automatic memory, last 7 days: \d+ shown\. Checked with a clear verdict: \d+ \(\d+% coverage\)|No automatic item output was confirmed)/).waitFor()
       if (await account.getByText(/earlier scorecard definitions/).count()) fail('a live report is labelled with earlier definitions')
       const rows = card.locator('.ui-project-row > summary')
       if (!(await rows.count())) fail('the scorecard lists no project')
@@ -425,9 +428,40 @@ async function main() {
       await saveHours(6)
       await saveHours(24)
 
+      // Drive both hook executables on a fresh, isolated host profile. Keep the
+      // agent credential in the fixture process, outside page JavaScript.
+      const home = mkdtempSync(join(tmpdir(), 'memory-briefing-'))
+      let appearances = 0
+      try {
+        const cwd = join(home, 'journey-alpha')
+        const config = join(home, 'host.json')
+        const env = { HOME: home, PATH: process.env.PATH, TRICKTIC_MEMORY_HOST_CONFIG: config, PYTHONDONTWRITEBYTECODE: '1' }
+        execFileSync('git', ['init', '-q', cwd], { env })
+        writeFileSync(config, JSON.stringify({ version: 1, url: service.api, token: service.host_token, expires_at: Date.now() / 1000 + 600 }), { mode: 0o600 })
+        for (const hook of ['memory_session_hook.py', 'codex_session_hook.py']) {
+          const input = JSON.stringify({ cwd, session_id: crypto.randomUUID(), hook_event_name: 'UserPromptSubmit',
+            prompt: 'Work on board card EX-259: check the staging flag for deploy script migrations and scratch database integration tests.' })
+          const stdout = execFileSync('python3', [join(HERE, '../../../clients/agent', hook)], { cwd, env, input, encoding: 'utf8' })
+          const text = stdout ? JSON.parse(stdout).hookSpecificOutput.additionalContext : ''
+          appearances += text.split('\n').filter(line => /\(mem(?:cand)?_[A-Za-z0-9_:.-]+\)$/.test(line)).length
+        }
+      } finally {
+        rmSync(home, { recursive: true, force: true })
+      }
+
       // Quality: the scoreboard answers for user traffic only, never with an invented rate.
       const board = await api('scoreboard?window_days=30&bucket=day')
       if (board.status !== 200) fail(`the scoreboard answered ${board.status}`)
+      const briefing = board.body.automatic_briefing
+      if (appearances === 0 || briefing?.confirmed !== 4 || briefing.shown !== appearances || briefing.unknown_receipts !== 0)
+        fail(`hook and scoreboard counts differ (confirmed ${briefing?.confirmed}, shown ${briefing?.shown}, hook rows ${appearances})`)
+      if (briefing.passed || briefing.failed || briefing.helpful || briefing.checker_enabled) fail('missing evidence became a rating or outcome')
+      await visit(page, page, named('Quality'), 'standalone')
+      const final = page.getByRole('region', { name: 'Automatic briefings' })
+      await see(final, `${briefing.selected} selected · ${appearances} shown · ${briefing.omitted} omitted · 0 unknown`)
+      await see(final, 'Automatic usefulness checks are off')
+      await see(final, `0 helpful · 0 mixed · 0 unhelpful · ${appearances} unrated`)
+      await see(final, `0 passed · 0 failed · ${briefing.briefings} unknown`)
       const population = board.body.population
       if (population?.purpose !== 'user' || !['probe', 'internal', 'setup', 'replay'].every(kind => population.excluded.includes(kind))) fail('the scoreboard does not attest its user population')
       if (board.body.window?.window_days !== 30 || typeof board.body.window.generated_at !== 'string') fail('the scoreboard window is not reported')

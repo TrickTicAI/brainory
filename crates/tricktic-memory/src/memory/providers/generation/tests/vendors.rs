@@ -21,6 +21,13 @@ const GATEWAY_TIMEOUT: usize = 5;
 const REFUSAL: usize = 6;
 const OTHER_MODEL: usize = 7;
 const SNAPSHOT: usize = 8;
+const NO_USAGE: usize = 9;
+const INVALID_USAGE: usize = 10;
+const FORMATION: usize = 11;
+const INVALID_FORMATION: usize = 12;
+/// EX-270: an answer cut off at the output ceiling, after one or no fact.
+const TRUNCATED: usize = 13;
+const TRUNCATED_EARLY: usize = 14;
 
 #[derive(Default)]
 struct FakeVendors {
@@ -28,6 +35,7 @@ struct FakeVendors {
     generations: AtomicUsize,
     listings: AtomicUsize,
     bodies: std::sync::Mutex<Vec<Value>>,
+    anthropic_error: std::sync::Mutex<Option<Value>>,
 }
 /// The key exactly as each vendor's API expects it.
 fn authorized(vendor: Vendor, headers: &HeaderMap) -> bool {
@@ -85,6 +93,11 @@ async fn generate(
     s.generations.fetch_add(1, Ordering::SeqCst);
     s.bodies.lock().unwrap().push(body.clone());
     let behavior = s.behavior.load(Ordering::SeqCst);
+    if vendor == Vendor::Anthropic {
+        if let Some(error) = s.anthropic_error.lock().unwrap().clone() {
+            return (StatusCode::BAD_REQUEST, Json(error));
+        }
+    }
     let private = Json(json!({"error":{"message":"SYNTHETIC_PRIVATE_DIAGNOSTIC"}}));
     match behavior {
         QUOTA => return (StatusCode::TOO_MANY_REQUESTS, private),
@@ -111,8 +124,46 @@ async fn generate(
         .find(|m| prompts::prompt(*m) == prompt.as_str().unwrap())
         .unwrap();
     let evidence: Value = serde_json::from_str(evidence.as_str().unwrap()).unwrap();
+    if vendor == Vendor::Anthropic {
+        let knowledge = body.pointer(
+            "/output_config/format/schema/properties/facts/items/properties/knowledge/anyOf",
+        );
+        // Reproduce the live schema-class refusal using the old repeated
+        // formation objects. This is a fixture, not a vendor-wide size limit.
+        if knowledge.and_then(Value::as_array).is_some_and(|variants| {
+            variants
+                .iter()
+                .filter(|v| v["properties"].get("evidence").is_some())
+                .count()
+                > 1
+        }) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"type":"invalid_request_error",
+                "message":"schema too complex"}})),
+            );
+        }
+    }
     let text = if behavior == MALFORMED {
         "SYNTHETIC_PRIVATE_DIAGNOSTIC".to_owned()
+    } else if mode == Mode::Distill && matches!(behavior, FORMATION | INVALID_FORMATION) {
+        let label = if behavior == INVALID_FORMATION {
+            "cause_effect/accepted"
+        } else {
+            "decision/accepted"
+        };
+        json!({"facts":[{"title":"Checkouts","content":"Use isolated checkouts.","summary":"","tags":[],"kind":"semantic",
+            "knowledge":{"version":"memory.formation.v1","category_state":label,"subject":"Checkouts",
+                "claim":"Use isolated checkouts.","reasons":["Separate changes"],"alternatives":[],"conditions":[],
+                "exceptions":[],"steps":[],"evidence":[{"source_id":"setup","quote":"Use isolated checkouts."}]}}]}).to_string()
+    } else if mode == Mode::Distill && matches!(behavior, TRUNCATED | TRUNCATED_EARLY) {
+        let fact = |n: usize| {
+            json!({"title":format!("Lesson {n}"),"content":format!("Synthetic lesson {n}."),
+            "summary":"","tags":[],"kind":"semantic","knowledge":null})
+        };
+        let whole = json!({"facts":[fact(1),fact(2)]}).to_string();
+        let cut = whole.find("Lesson 2").unwrap();
+        whole[..if behavior == TRUNCATED { cut } else { 20 }].to_owned()
     } else {
         fake_output(&json!(Request::new(mode, evidence))).to_string()
     };
@@ -144,9 +195,24 @@ async fn generate(
                 "usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":40,"thoughtsTokenCount":10}})
         }
         Vendor::Anthropic => {
-            json!({"model":model,"stop_reason":if refused {"refusal"} else {"end_turn"},
-                "content":[{"type":"thinking","thinking":""},{"type":"text","text":text}],
-                "usage":{"input_tokens":90,"cache_read_input_tokens":10,"output_tokens":50}})
+            let stop = if refused {
+                "refusal"
+            } else if mode == Mode::Distill && matches!(behavior, TRUNCATED | TRUNCATED_EARLY) {
+                "max_tokens"
+            } else {
+                "end_turn"
+            };
+            let mut reply = json!({"model":model,"stop_reason":stop,
+                "content":[{"type":"thinking","thinking":""},{"type":"text","text":text}]});
+            if behavior != NO_USAGE {
+                reply["usage"] = json!({"input_tokens":90,"cache_read_input_tokens":10,
+                    "cache_creation_input_tokens":7,"cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":2},
+                    "output_tokens":50,"extra":"SYNTHETIC_PRIVATE_USAGE"});
+                if behavior == INVALID_USAGE {
+                    reply["usage"]["input_tokens"] = json!(-1);
+                }
+            }
+            reply
         }
     };
     (StatusCode::OK, Json(reply))
@@ -480,6 +546,224 @@ async fn every_vendor_connects_one_account_key_and_serves_writer_and_judge() {
         }
         assert_eq!(v.f.server.calls.load(Ordering::SeqCst), 0);
     }
+}
+
+#[tokio::test]
+async fn anthropic_writer_tests_compact_formation_and_saves_canonical_fields() {
+    if crate::db::test_support::skip_in_runtime_role_pass() {
+        return;
+    }
+    let v = Vendors::new(Vendor::Anthropic).await;
+    v.f.policies(120_000).await;
+    v.key(0, KEY).await;
+    let revision = v.draft(Surface::Distill).await;
+    v.behave(FORMATION);
+    let test = v.test(Surface::Distill, revision).await;
+    assert_eq!(test["verified"], true, "{test}");
+    let id: Uuid = serde_json::from_value(test["usage_receipt"].clone()).unwrap();
+    let knowledge: Value = sqlx::query_scalar(
+        "SELECT response#>'{output,facts,0,knowledge}' FROM memory_provider_usage WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&v.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(knowledge["category"], "decision");
+    assert_eq!(knowledge["state"], "accepted");
+    assert!(knowledge.get("category_state").is_none());
+    assert_eq!(knowledge["evidence"][0]["quote"], "Use isolated checkouts.");
+
+    let mut wire = v.server.bodies.lock().unwrap()[0].clone();
+    let choices = &wire["output_config"]["format"]["schema"]["properties"]["facts"]["items"]
+        ["properties"]["knowledge"]["anyOf"];
+    assert_eq!(choices.as_array().unwrap().len(), 2);
+    assert_eq!(choices[1], json!({"type":"null"}));
+    assert_eq!(
+        choices[0]["properties"]["category_state"]["enum"],
+        json!([
+            "decision/accepted",
+            "decision/proposed",
+            "cause_effect/supported",
+            "cause_effect/uncertain",
+            "procedure/supported",
+            "fact/supported",
+            "fact/uncertain"
+        ])
+    );
+    // Submit the legacy repeated-object shape to the same local server.
+    wire["output_config"]["format"]["schema"] = schemas::schema(Mode::Distill);
+    let rejected = reqwest::Client::new()
+        .post(&v.f.model.endpoint)
+        .header("x-api-key", KEY)
+        .header("anthropic-version", "2023-06-01")
+        .json(&wire)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
+    // Even a model which ignores the enum cannot publish an illegal pair.
+    // EX-270: the lesson itself is kept with its formation cleared.
+    v.behave(INVALID_FORMATION);
+    let invalid = v.test(Surface::Distill, revision).await;
+    assert_eq!(invalid["verified"], true, "{invalid}");
+    let id: Uuid = serde_json::from_value(invalid["usage_receipt"].clone()).unwrap();
+    let fact: Value = sqlx::query_scalar(
+        "SELECT response#>'{output,facts,0}' FROM memory_provider_usage WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&v.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(fact["title"], "Checkouts");
+    assert_eq!(fact["knowledge"], Value::Null);
+}
+
+/// EX-270: 174 of 177 live Writer failures in a week stopped at the output
+/// ceiling. The completed facts are kept without another model call; an
+/// answer cut before its first complete fact still fails.
+#[tokio::test]
+async fn anthropic_writer_keeps_the_facts_completed_before_the_output_ceiling() {
+    if crate::db::test_support::skip_in_runtime_role_pass() {
+        return;
+    }
+    let v = Vendors::new(Vendor::Anthropic).await;
+    v.f.policies(120_000).await;
+    v.key(0, KEY).await;
+    let revision = v.draft(Surface::Distill).await;
+    // One call per probed mode, the same as a clean answer: no retry call.
+    let calls = || v.server.generations.load(Ordering::SeqCst);
+    let before = calls();
+    assert_eq!(v.test(Surface::Distill, revision).await["verified"], true);
+    let clean = calls() - before;
+    v.behave(TRUNCATED);
+    let before = calls();
+    let cut = v.test(Surface::Distill, revision).await;
+    assert_eq!(cut["verified"], true, "{cut}");
+    assert_eq!(calls() - before, clean);
+    let id: Uuid = serde_json::from_value(cut["usage_receipt"].clone()).unwrap();
+    let facts: Value = sqlx::query_scalar(
+        "SELECT response#>'{output,facts}' FROM memory_provider_usage WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&v.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(facts.as_array().unwrap().len(), 1);
+    assert_eq!(facts[0]["title"], "Lesson 1");
+
+    v.behave(TRUNCATED_EARLY);
+    let early = v.test(Surface::Distill, revision).await;
+    assert_eq!(early["verified"], false);
+    assert_eq!(v.usage(&early).await.0, "failed");
+}
+
+#[tokio::test]
+async fn anthropic_receipts_keep_reported_counts_even_when_the_answer_fails_validation() {
+    if crate::db::test_support::skip_in_runtime_role_pass() {
+        return;
+    }
+    let v = Vendors::new(Vendor::Anthropic).await;
+    v.f.policies(120_000).await;
+    v.key(0, KEY).await;
+    let revision = v.draft(Surface::Distill).await;
+    for behavior in [OK, MALFORMED, REFUSAL, OTHER_MODEL, NO_USAGE, INVALID_USAGE] {
+        v.behave(behavior);
+        let test = v.test(Surface::Distill, revision).await;
+        assert_eq!(
+            test["verified"],
+            matches!(behavior, OK | NO_USAGE | INVALID_USAGE)
+        );
+        let id: Uuid = serde_json::from_value(test["usage_receipt"].clone()).unwrap();
+        let billed: Option<Value> =
+            sqlx::query_scalar("SELECT billed_tokens FROM memory_provider_usage WHERE id=$1")
+                .bind(id)
+                .fetch_one(&v.f.pool)
+                .await
+                .unwrap();
+        let expected = (!matches!(behavior, NO_USAGE | INVALID_USAGE)).then(|| json!({
+            "input_tokens":90,"output_tokens":50,"cache_read_input_tokens":10,"cache_creation_input_tokens":7,
+            "cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":2}
+        }));
+        assert_eq!(billed, expected);
+    }
+}
+
+#[tokio::test]
+async fn anthropic_http_errors_keep_only_known_types_and_reason_classes() {
+    if crate::db::test_support::skip_in_runtime_role_pass() {
+        return;
+    }
+    let v = Vendors::new(Vendor::Anthropic).await;
+    v.f.policies(120_000).await;
+    v.key(0, KEY).await;
+    let revision = v.draft(Surface::Distill).await;
+    let oversized = "schema ".repeat(3_000);
+    for (kind, detail, expected_kind, reason) in [
+        (
+            "invalid_request_error",
+            "Your credit balance is too low",
+            "invalid_request_error",
+            "credits",
+        ),
+        (
+            "invalid_request_error",
+            "Schema is too complex for compilation",
+            "invalid_request_error",
+            "schema",
+        ),
+        (
+            "not_found_error",
+            "model: sample",
+            "not_found_error",
+            "model",
+        ),
+        (
+            "permission_error",
+            "This organization lacks permission",
+            "permission_error",
+            "access",
+        ),
+        (
+            "invalid_request_error",
+            "output_config.effort is unsupported",
+            "invalid_request_error",
+            "parameter",
+        ),
+        ("api_error", "unexpected error", "api_error", "other"),
+        (
+            "SYNTHETIC_PRIVATE_TYPE",
+            "unexpected error",
+            "other",
+            "other",
+        ),
+        (
+            "invalid_request_error",
+            oversized.as_str(),
+            "other",
+            "other",
+        ),
+    ] {
+        *v.server.anthropic_error.lock().unwrap() = Some(json!({"error":{"type":kind,
+            "message":format!("{detail}: SYNTHETIC_PRIVATE_DIAGNOSTIC")}}));
+        let before = v.server.generations.load(Ordering::SeqCst);
+        let test = v.test(Surface::Distill, revision).await;
+        assert_eq!(test["verified"], false);
+        let (state, _, failure, _) = v.usage(&test).await;
+        let failure = failure.unwrap();
+        assert_eq!(state, "failed");
+        assert_eq!(failure["api_status"], 400);
+        assert_eq!(failure["api_error"], expected_kind);
+        assert_eq!(failure["check"], reason);
+        assert_eq!(failure["class"], "rejected");
+        assert_eq!(v.server.generations.load(Ordering::SeqCst), before + 1);
+        assert!(!format!("{test}{failure}").contains("SYNTHETIC_PRIVATE"));
+    }
+    *v.server.anthropic_error.lock().unwrap() = Some(json!("SYNTHETIC_PRIVATE_DIAGNOSTIC"));
+    let test = v.test(Surface::Distill, revision).await;
+    let failure = v.usage(&test).await.2.unwrap();
+    assert_eq!(failure["api_error"], "other");
+    assert_eq!(failure["check"], "other");
 }
 
 #[tokio::test]

@@ -35,6 +35,8 @@ export const CATALOG: CatalogModel[] = [
   // A second calibrated Search model, so changing between two can be tested.
   { id: 'openrouter-voyage.0b5e0b5e0b5e', provider: 'openrouter-voyage', model: 'voyageai/voyage-4', name: 'Voyage 4', price: metered(60_000, 0), flat_rate: false, roles: ['search'], account: 'openrouter' },
   { id: 'openrouter-voyage-rerank.8f3b79575816', provider: 'openrouter-voyage-rerank', model: 'voyageai/rerank-3', name: null, price: null, flat_rate: false, roles: ['ranking'], account: 'openrouter' },
+  // The cheaper Ranking model, offered beside the one an install starts with (EX-310).
+  { id: 'openrouter-voyage-rerank.df84cb9c9fac', provider: 'openrouter-voyage-rerank', model: 'voyageai/rerank-3-lite', name: null, price: null, flat_rate: false, roles: ['ranking'], account: 'openrouter' },
   { id: 'openrouter-generation.c23a5edb436e', provider: 'openrouter-generation', model: 'anthropic/claude-haiku-4.5', name: 'Claude Haiku 4.5', price: metered(1_000_000, 5_000_000), flat_rate: false, roles: writerAndJudge, account: 'openrouter' },
   { id: 'openrouter-generation.7bcd1b2f36fe', provider: 'openrouter-generation', model: 'google/gemini-2.5-flash', name: 'Gemini 2.5 Flash', price: metered(300_000, 2_500_000), flat_rate: false, roles: writerAndJudge, account: 'openrouter' },
   // Listed by the account with no price: offered, tested and applied like any other.

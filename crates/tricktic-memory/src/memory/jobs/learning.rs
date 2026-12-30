@@ -11,6 +11,18 @@ fn key(kind: &str, binding: Uuid, subject: &str) -> Uuid {
     bytes.copy_from_slice(&hash[..16]);
     Uuid::from_bytes(bytes)
 }
+/// An expired consolidation (alias `q`) is a missed save only while its capture
+/// still holds admitted content. Erasure clears the handoff payload and marks
+/// the source; exclusion or internal marking of any part of the session also
+/// withdraws it. Such a capture is neither counted nor retained for recovery.
+pub(in crate::memory) const CAPTURE_CONTENT_RETAINED: &str = "EXISTS (
+    SELECT FROM memory_capture_handoffs h JOIN memory_capture_sources s ON s.id=h.source_id
+    WHERE h.id=CASE WHEN q.subject ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                    THEN q.subject::uuid END
+      AND h.payload IS NOT NULL AND NOT s.erased AND NOT s.excluded AND NOT s.internal
+      AND NOT EXISTS (SELECT FROM memory_capture_sources o WHERE o.binding_id=s.binding_id
+            AND o.session_id=s.session_id AND (o.erased OR o.excluded OR o.internal)))";
+
 impl Worker {
     /// Run every 30 seconds alongside job runners. A final handoff queues its
     /// exact recall/item pairs atomically; restart recovery uses these same keys.
@@ -69,6 +81,7 @@ impl Worker {
         if !self.enabled {
             return Err(Error::Unavailable);
         }
+        self.expire_learning().await?;
         let mut count = 0;
         if self.usefulness_dispatch_enabled().await?
             && self.registry.get("memory.usefulness_judge").is_ok()
@@ -205,12 +218,20 @@ impl Worker {
             .bind(self.context.fixture()).bind(crate::memory::candidates::AGENT_WRITE_JUDGE).execute(&self.pool).await?;
         let retried=sqlx::query("WITH failed AS (SELECT q.id,q.job_id FROM memory_learning_queue q LEFT JOIN memory_jobs j ON j.id=q.job_id WHERE q.kind=$1 AND EXISTS(SELECT 1 FROM memory_item_store_state st WHERE st.binding_id=q.binding_id AND st.fixture_only=$2) AND q.payload @> '{\"automatic_decision\":true}' AND q.state='submitted' AND (j.id IS NULL OR j.state IN ('failed','cancelled')) AND EXISTS(SELECT 1 FROM memory_write_candidates c WHERE c.binding_id=q.binding_id AND c.id=q.subject AND c.payload IS NOT NULL AND c.status IN ('pending','deferred')) ORDER BY q.created_at,q.id LIMIT 50 FOR UPDATE OF q SKIP LOCKED), released AS (UPDATE memory_jobs j SET payload=NULL FROM failed f WHERE j.id=f.job_id AND j.state='failed') UPDATE memory_learning_queue q SET state='pending',job_id=NULL,attempts=q.attempts+1,available_at=clock_timestamp()+make_interval(secs=>least(43200,60*power(2,least(q.attempts+1,10)))::double precision),expires_at=greatest(q.expires_at,clock_timestamp()+interval '7 days'+make_interval(secs=>least(43200,60*power(2,least(q.attempts+1,10)))::double precision)) FROM failed f WHERE q.id=f.id")
             .bind(crate::memory::candidates::AGENT_WRITE_JUDGE).bind(self.context.fixture()).execute(&self.pool).await?;
-        let rows:Vec<(String,Value,String)>=sqlx::query_as("SELECT q.subject,q.reference,CASE WHEN q.state='abandoned' THEN 'judge_admission_refused' ELSE 'judge_unavailable' END FROM memory_learning_queue q WHERE q.kind=$1 AND EXISTS(SELECT 1 FROM memory_item_store_state st WHERE st.binding_id=q.binding_id AND st.fixture_only=$2) AND q.payload @> '{\"automatic_decision\":true}' AND (q.state='abandoned' OR (q.state='pending' AND q.expires_at<=clock_timestamp())) AND EXISTS(SELECT 1 FROM memory_write_candidates c WHERE c.binding_id=q.binding_id AND c.id=q.subject AND c.payload IS NOT NULL AND c.status IN ('pending','deferred')) ORDER BY q.created_at,q.id LIMIT 50")
+        let rows:Vec<(String,Value,String)>=sqlx::query_as("SELECT q.subject,q.reference,CASE WHEN q.state='abandoned' AND q.payload->>'abandon_reason' IS DISTINCT FROM 'expired' THEN 'judge_admission_refused' ELSE 'judge_unavailable' END FROM memory_learning_queue q WHERE q.kind=$1 AND EXISTS(SELECT 1 FROM memory_item_store_state st WHERE st.binding_id=q.binding_id AND st.fixture_only=$2) AND q.payload @> '{\"automatic_decision\":true}' AND (q.state='abandoned' OR (q.state='pending' AND q.expires_at<=clock_timestamp())) AND EXISTS(SELECT 1 FROM memory_write_candidates c WHERE c.binding_id=q.binding_id AND c.id=q.subject AND c.payload IS NOT NULL AND c.status IN ('pending','deferred')) ORDER BY q.created_at,q.id LIMIT 50")
             .bind(crate::memory::candidates::AGENT_WRITE_JUDGE).bind(self.context.fixture()).fetch_all(&self.pool).await?;
         let mut count = retried.rows_affected() as usize;
         for (id, reference, reason) in rows {
             let r: Reference = serde_json::from_value(reference)?;
             let mut tx = self.pool.begin().await?;
+            // EX-295: the project before the proposal, like every other writer. The other
+            // way round a change of the same proposal was a deadlock that rejected it.
+            sqlx::query(
+                "SELECT binding_id FROM memory_item_store_state WHERE binding_id=$1 FOR UPDATE",
+            )
+            .bind(r.scope.binding_id)
+            .execute(&mut *tx)
+            .await?;
             // EX-171: a fact that only waited for its conflict check is
             // saved as first decided; the check never costs a fact.
             match processing::consolidation::judge::save_unchecked(&mut tx, &r, &id, &reason).await
@@ -226,6 +247,8 @@ impl Worker {
                 Err(_) => {
                     tx.rollback().await?;
                     tx = self.pool.begin().await?;
+                    sqlx::query("SELECT binding_id FROM memory_item_store_state WHERE binding_id=$1 FOR UPDATE")
+                        .bind(r.scope.binding_id).execute(&mut *tx).await?;
                 }
             }
             let n=sqlx::query("UPDATE memory_write_candidates SET status='rejected',revision=revision+1 WHERE binding_id=$1 AND id=$2 AND EXISTS(SELECT 1 FROM memory_item_store_state st WHERE st.binding_id=$1 AND st.fixture_only=$3) AND payload IS NOT NULL AND status IN ('pending','deferred')")
@@ -240,6 +263,43 @@ impl Worker {
         }
         Ok(count)
     }
+    // Expiry does not require a registered handler, egress or a current grant.
+    // Preserve the admitted reference and any automatic decision for settlement.
+    async fn expire_learning(&self) -> Result<()> {
+        sqlx::query(
+            "WITH expired AS (
+               SELECT q.id FROM memory_learning_queue q
+               JOIN memory_item_store_state st USING(binding_id)
+               WHERE st.fixture_only=$1 AND st.restore_ready AND q.state='pending'
+                 AND q.expires_at<=now()
+               ORDER BY q.expires_at,q.id LIMIT 100 FOR UPDATE OF q SKIP LOCKED
+             )
+             UPDATE memory_learning_queue q SET state='abandoned',
+               payload=coalesce(nullif(q.payload,'null'::jsonb),'{}'::jsonb)
+                   || jsonb_build_object('abandon_reason','expired','abandoned_at',now())
+             FROM expired e WHERE q.id=e.id",
+        )
+        .bind(self.context.fixture())
+        .execute(&self.pool)
+        .await?;
+        // Never purge pending work, unsettled saves or the only record of a
+        // missed capture. A late sweep must leave time to inspect its result.
+        // An erased, excluded or internal capture has nothing left to recover.
+        sqlx::query(&format!(
+            "DELETE FROM memory_learning_queue q USING memory_item_store_state st
+             WHERE st.binding_id=q.binding_id AND st.fixture_only=$1 AND st.restore_ready
+               AND q.state<>'pending' AND q.expires_at<now()-interval '30 days'
+               AND NOT EXISTS (SELECT FROM memory_write_candidates c WHERE q.kind='memory.agent_write_judge'
+                   AND c.binding_id=q.binding_id AND c.id=q.subject AND c.status IN ('pending','deferred'))
+               AND (q.payload->>'abandon_reason' IS DISTINCT FROM 'expired' OR
+                   ((q.payload->>'abandoned_at')::timestamptz<now()-interval '30 days'
+                    AND (q.kind<>'memory.consolidate' OR NOT {CAPTURE_CONTENT_RETAINED} OR EXISTS (
+                      SELECT FROM memory_jobs j WHERE j.binding_id=q.binding_id AND j.kind=q.kind
+                        AND j.state='succeeded' AND j.reference->'sources' @> (q.reference->'sources')))))"))
+            .bind(self.context.fixture()).execute(&self.pool).await?;
+        Ok(())
+    }
+
     /// EX-08: queued extraction and judge work, submitted under the Scope and
     /// Fence that admitted the write. Unregistered handlers, closed egress or an
     /// unassigned model leave rows pending until they expire; a refused
@@ -258,13 +318,6 @@ impl Worker {
         .collect();
         if kinds.is_empty() {
             return Ok(0);
-        }
-        if !saves {
-            // Retention cleanup belongs to the background dispatcher, not the
-            // save admission path.
-            sqlx::query("DELETE FROM memory_learning_queue WHERE expires_at<clock_timestamp()-interval '30 days'")
-                .execute(&self.pool)
-                .await?;
         }
         // Only bindings whose owner applied the model this work starts with.
         let rows:Vec<(Uuid,String,Value,Value,i64,i32)>=sqlx::query_as("SELECT q.id,q.kind,q.reference,q.payload,e.revision,q.attempts FROM memory_learning_queue q JOIN memory_job_egress e USING(binding_id) WHERE q.state='pending' AND NOT memory_background_limited(q.binding_id,q.kind) AND q.kind=ANY($1) AND q.available_at<=clock_timestamp() AND q.expires_at>clock_timestamp() AND e.model_allowed AND EXISTS(SELECT 1 FROM memory_provider_assignments m WHERE m.binding_id=q.binding_id AND m.surface=CASE q.kind WHEN 'memory.consolidate' THEN 'memory.distill' WHEN 'memory.entities' THEN 'memory.distill' ELSE 'memory.distill_quality_judge' END AND m.active->>'state'='model') ORDER BY row_number() OVER(PARTITION BY q.binding_id ORDER BY q.available_at,q.id),q.available_at,q.id LIMIT 8")

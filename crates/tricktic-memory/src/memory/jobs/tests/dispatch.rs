@@ -255,11 +255,13 @@ impl Model for BlockingModel {
         Ok(Value::Null)
     }
 }
-struct BlockingCall(Arc<BlockingModel>);
+/// The second signal holds the job between its model call and its commit.
+struct BlockingCall(Arc<BlockingModel>, Arc<tokio::sync::Notify>);
 #[async_trait::async_trait]
 impl Handler for BlockingCall {
     async fn execute(&self, c: &Context, p: &Value) -> std::result::Result<Step, Failure> {
         let result = c.model(self.0.as_ref(), "distill", p).await?;
+        self.1.notified().await;
         Ok(Step { done: true, result })
     }
     async fn commit(
@@ -286,7 +288,11 @@ async fn policy_acknowledgement_serializes_with_inflight_egress() {
         entered: tokio::sync::Notify::new(),
         release: tokio::sync::Notify::new(),
     });
-    let w = worker(f.pool.clone(), Arc::new(BlockingCall(p.clone())));
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let w = worker(
+        f.pool.clone(),
+        Arc::new(BlockingCall(p.clone(), changed.clone())),
+    );
     let mut s = request(&f);
     s.reference.egress_revision = 1;
     let r = w.submit(s).await.unwrap();
@@ -309,7 +315,10 @@ async fn policy_acknowledgement_serializes_with_inflight_egress() {
  }}).await.unwrap();
     assert!(!changer.is_finished());
     p.release.notify_one();
+    // Ending dispatch frees the lock for the writer and for the job's commit.
+    // Let the writer finish first; on a loaded host the commit could win.
     changer.await.unwrap();
+    changed.notify_one();
     assert!(runner.await.unwrap().is_err());
     assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT state FROM memory_jobs WHERE id=$1")

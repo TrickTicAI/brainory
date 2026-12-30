@@ -9,7 +9,7 @@ import type { PanelProps } from '../registry'
 import { Failure, useResource } from '../resource'
 import { eligible, fresh, percentage, scoreboard, stamp } from '../health/model'
 import { Metadata, OutcomeHealth, Reasons } from '../health/Evidence'
-import type { Scoreboard } from '../health/types'
+import type { BriefingEvidence, Scoreboard } from '../health/types'
 import { LiveQuality } from './LiveQuality'
 import { Scorecard, offersScorecard } from './Scorecard'
 /** The readable scorecard when the service offers it; otherwise the older scoreboard, or a plain refusal. */
@@ -65,6 +65,50 @@ function Scoreboard(props: PanelProps) {
     </section>
   )
 }
+const coverage = (value: number | null) => value == null ? 'Unknown' : `${Math.round(value * 100)}%`
+
+export function Briefings({ data: b }: { data: BriefingEvidence }) {
+  return (
+    <section aria-label="Automatic briefings" className="st-card ui-pad">
+      <h3>Automatic briefings</h3>
+      <p>{b.selected} selected · {b.shown} shown · {b.omitted} omitted · {b.unknown_items} unknown</p>
+      <p className="ui-muted ui-small">
+        The client confirmed {b.confirmed} of {b.receipts} lookup results ({coverage(b.confirmation_coverage)}).
+        {' '}{b.confirmed_empty} were empty. Delivery is unknown for {b.unknown_receipts}.
+      </p>
+      <div className="ui-grid ui-cols-3">
+        <div>
+          <h4>Final output</h4>
+          {Object.keys(b.sections).length === 0 && <p>No items selected</p>}
+          {Object.entries({ standing: 'Standing instructions', theme: 'Theme rules', rulebook: 'Project rules', task: 'Task memories', unknown: 'Unclassified items' }).map(([key, label]) => {
+            const row = b.sections[key]
+            return row && <p key={key}>{label} · {row.shown} of {row.selected} shown · {row.selected - row.shown - row.unknown} omitted · {row.unknown} unknown</p>
+          })}
+        </div>
+        <div>
+          <h4>Explicit ratings</h4>
+          <p>{b.helpful} helpful · {b.mixed} mixed · {b.unhelpful} unhelpful · {b.unrated} unrated</p>
+          <p>Rating coverage · {coverage(b.rating_coverage)}</p>
+        </div>
+        <div>
+          <h4>Verified task completion</h4>
+          <p>{b.passed} passed · {b.failed} failed · {b.unknown_outcomes} unknown</p>
+          <p>Outcome coverage · {coverage(b.outcome_coverage)} across {b.briefings} nonempty briefings</p>
+        </div>
+      </div>
+      <p className="ui-muted ui-small">
+        Only board or owner reports tied to a single task establish completion. A passing task does not show which memories helped.
+        Repeated lookups and matching words carry no rating.
+      </p>
+      <p>Automatic usefulness checks are {b.checker_enabled ? 'on' : 'off'}. {b.judged} items have a clear automated judgment.</p>
+      {['no_cases', 'insufficient_cases'].includes(b.retrieval_sample ?? '') && <p>Too few graded cases to assess retrieval.</p>}
+      {b.retrieval_sample == null && <p>Retrieval sample size is unknown.</p>}
+      {b.retrieval_sample === 'partial' && <p role="alert">Some retrieval cases could not be evaluated.</p>}
+      {b.missing_grade_telemetry && <p role="alert">Expected grading records are missing after completed sessions.</p>}
+    </section>
+  )
+}
+
 export function ScoreboardEvidence({ data: s, ...props }: { data: Scoreboard } & PanelProps) {
   const qualified = eligible(s.population)
   const u = s.usefulness,
@@ -102,9 +146,11 @@ export function ScoreboardEvidence({ data: s, ...props }: { data: Scoreboard } &
             Measured user population only. Probe, internal, setup and replay traffic and retired labels
             excluded by the authority.
           </p>
+          {s.automatic_briefing ? <Briefings data={s.automatic_briefing} /> : <p>Final client output and task completion are unknown on this service version.</p>}
           <div className="ui-grid ui-cols-3">
           <section className="st-card ui-pad">
             <h3>Usefulness</h3>
+            <p className="ui-muted ui-small">{s.automatic_briefing ? 'Explicit ratings and automated judgments across confirmed briefings and deliberate recalls.' : 'Legacy estimates may include unconfirmed selections and indirect signals.'}</p>
             {u ? (
               <>
                 <div className="ui-donut-row">
@@ -117,7 +163,7 @@ export function ScoreboardEvidence({ data: s, ...props }: { data: Scoreboard } &
                   </ul>
                 </div>
                 <p>
-                  {percentage(u.usefulness_rate, u.decided_injections)} · {u.decided_injections} judged /{' '}
+                  {percentage(u.usefulness_rate, u.decided_injections)} · {u.decided_injections} rated /{' '}
                   {u.injections} injections. Coverage {percentage(u.usefulness_coverage, u.injections)}.
                 </p>
                 <p>

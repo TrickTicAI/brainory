@@ -558,6 +558,75 @@ async fn workspace_provenance_follows_rotated_agent_without_replacing_source_his
     assert_eq!(actor, after);
 }
 
+/// EX-301: the host's own route. PostgreSQL's answers are raised here on
+/// purpose; the sequence counts every run, also those that were rolled back.
+#[tokio::test]
+async fn a_workspace_session_is_bound_again_only_after_a_deadlock_and_only_once() {
+    if crate::db::test_support::skip_in_runtime_role_pass() {
+        return;
+    }
+    let f = fixture().await;
+    f.request(Action::Install, "install").await.unwrap();
+    sqlx::raw_sql("CREATE SEQUENCE sources_written;
+        CREATE FUNCTION synthetic_deadlock() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+         CASE nextval('sources_written')
+          WHEN 1,5,6 THEN RAISE EXCEPTION 'synthetic' USING ERRCODE='40P01';
+          WHEN 3 THEN RAISE EXCEPTION 'synthetic' USING ERRCODE='57014';
+          WHEN 4 THEN RAISE EXCEPTION 'synthetic' USING ERRCODE='55P03';
+          ELSE RETURN NULL; END CASE; END $$;
+        CREATE TRIGGER synthetic_deadlock AFTER INSERT ON memory_capture_sources FOR EACH ROW EXECUTE FUNCTION synthetic_deadlock();")
+        .execute(&f.pool).await.unwrap();
+    let workspace = || workspaces::AttestedWorkspace {
+        root: "/synthetic/owner/repo".into(),
+        file_id: "1:2".into(),
+        provider_session_id: "native-session-fixture".into(),
+        transcript_roots: vec!["/synthetic/owner/transcripts".into()],
+        source: crate::memory::capture::AttestedSource {
+            session_id: Uuid::new_v4(),
+            observation: crate::memory::domain::Observation {
+                id: Uuid::new_v4(),
+                repository_id: f.scope.repository_id.unwrap(),
+                workspace_id: Uuid::new_v4(),
+                host_id: f.host,
+                commit_oid: None,
+                branch_ref: None,
+                dirty: false,
+                source_sequence: 0,
+            },
+            agent: "codex".into(),
+            client_version: 1,
+            run_id: None,
+            incarnation: Uuid::new_v4(),
+            lineage: Uuid::new_v4(),
+            excluded: true,
+            internal: false,
+        },
+    };
+    let runs = async || -> i64 {
+        sqlx::query_scalar("SELECT last_value FROM sources_written")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+    };
+    let bind = || {
+        f.fleet
+            .bind_workspace(&f.scope, &f.fence, f.client, f.daemon, workspace())
+    };
+    let source = bind().await.unwrap();
+    assert_eq!(runs().await, 2);
+    let stored: Vec<(Uuid, bool)> =
+        sqlx::query_as("SELECT id,excluded FROM memory_capture_sources")
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, [(source, true)]);
+    // A cancelled statement, a lock timeout, and a second deadlock in a row.
+    for expected in [3, 4, 6] {
+        assert_eq!(bind().await, Err(Error::Unavailable));
+        assert_eq!(runs().await, expected);
+    }
+}
+
 mod admitted_transactions;
 
 pub(in crate::memory) mod bootstrap;

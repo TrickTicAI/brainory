@@ -14,6 +14,7 @@ mod live;
 pub(in crate::memory::providers) mod policy;
 mod prompts;
 mod readiness;
+mod repair;
 mod reset;
 mod resolver;
 mod schemas;

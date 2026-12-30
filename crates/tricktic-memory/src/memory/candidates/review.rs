@@ -139,6 +139,17 @@ impl Access {
         c: &Candidate,
         owner_reviewer: Option<Uuid>,
     ) -> Result<Value> {
+        self.promote_checked(c, owner_reviewer, false).await
+    }
+    /// `no_duplicate`: this transaction, which holds the project, has already searched
+    /// for memories that say the same and found none. The very same text would have been
+    /// one of them, so it is not searched for again.
+    pub(super) async fn promote_checked(
+        &mut self,
+        c: &Candidate,
+        owner_reviewer: Option<Uuid>,
+        no_duplicate: bool,
+    ) -> Result<Value> {
         let owner_approved = owner_reviewer.is_some();
         if self.scope.scope_type == "business_context" {
             self.learning()?;
@@ -158,7 +169,7 @@ impl Access {
         // Recheck at publication, after any model delay. A competing accepted
         // version exactly says this (including qualifiers): the proposal merges into it as evidence
         // (EX-14), retained and restorable, never owner merge work.
-        if !owner_approved && c.proposal.target.is_none() && !c.proposal.forget {
+        if !owner_approved && !no_duplicate && c.proposal.target.is_none() && !c.proposal.forget {
             if let Some(target) = self.exact_duplicate_target(&c.proposal.record).await? {
                 let current = self.current_target(&target).await?;
                 let reference = memory_protocol::memory::jobs::Reference {
@@ -175,7 +186,8 @@ impl Access {
                     vec![c.proposal.record.lineage_id],
                 ]
                 .concat();
-                crate::memory::jobs::processing::consolidation::formation::reinforce(
+                use crate::memory::jobs::processing::consolidation::formation;
+                let reinforced = formation::reinforce(
                     &mut self.tx,
                     &reference,
                     &current.record,
@@ -184,6 +196,19 @@ impl Access {
                 )
                 .await
                 .map_err(|_| Error::Conflict)?;
+                if reinforced == formation::Reinforced::SourceLimit {
+                    // EX-290: said once is enough; no source is claimed.
+                    self.finish_candidate(
+                        c,
+                        "rejected",
+                        None,
+                        json!({"policy":super::settle::POLICY,"reason":formation::SOURCE_LIMIT,"target":target,"source_attached":false,"terminal":true}),
+                    )
+                    .await?;
+                    return Ok(
+                        json!({"candidate_id":c.id,"status":"rejected","duplicate_target":target}),
+                    );
+                }
                 self.finish_candidate(
                     c,
                     "merged",

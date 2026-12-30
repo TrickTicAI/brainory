@@ -9,18 +9,22 @@ pub(super) fn tokens_upper(r: &Request) -> u64 {
         .map(|d| (r.query.len() + d.text.len() + 128) as u64)
         .sum()
 }
+/// The name the pinned route answers with, for each model it is asked for.
+fn upstream_alias(m: &Model) -> Option<&'static str> {
+    match (m.model.as_str(), m.model_revision.as_str()) {
+        (OPENROUTER_MODEL, OPENROUTER_REVISION) => Some("rerank-3"),
+        (OPENROUTER_LITE_MODEL, OPENROUTER_LITE_REVISION) => Some("rerank-3-lite"),
+        _ => None,
+    }
+}
 pub(super) fn payload(m: &Model, input: &Value) -> Result<Value> {
     let r = request(input)?;
     let texts = r.documents.into_iter().map(|d| d.text).collect::<Vec<_>>();
     match m.provider.as_str() {
-        OPENROUTER_PROVIDER
-            if m.model == OPENROUTER_MODEL && m.model_revision == OPENROUTER_REVISION =>
-        {
-            Ok(
-                json!({"model":m.model,"query":r.query,"top_n":texts.len(),"documents":texts,
+        OPENROUTER_PROVIDER if upstream_alias(m).is_some() => Ok(
+            json!({"model":m.model,"query":r.query,"top_n":texts.len(),"documents":texts,
                 "provider":{"only":["voyageai"],"allow_fallbacks":false,"require_parameters":true}}),
-            )
-        }
+        ),
         "voyage-rerank" if m.model == VOYAGE_MODEL && m.model_revision == VOYAGE_REVISION => Ok(
             json!({"model":m.model,"query":r.query,"documents":texts,"return_documents":false,"truncation":false}),
         ),
@@ -76,7 +80,8 @@ pub(super) fn decode(
         OPENROUTER_PROVIDER => {
             let v: OpenRouter = serde_json::from_slice(body).map_err(|_| Error::Response)?;
             // Exact upstream alias observed through the pinned OpenRouter route.
-            if v.model != m.model && !(m.model == OPENROUTER_MODEL && v.model == "rerank-3") {
+            // One model's name is never accepted for the other.
+            if v.model != m.model && upstream_alias(m) != Some(v.model.as_str()) {
                 return Err(Error::Response);
             }
             if let Some(cost) = v.usage.as_ref().and_then(|u| u.cost) {
@@ -155,6 +160,7 @@ pub(super) fn decode(
     Ok(adapters::Reply {
         value,
         observed_model: m.model.clone(),
+        billed_tokens: None,
         observed_revision: m.model_revision.clone(),
         cost,
     })

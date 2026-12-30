@@ -584,3 +584,45 @@ async fn usefulness_aged_work_gets_a_slot_without_displacing_all_save_runners() 
     assert!(w.run_one().await.unwrap());
     assert_eq!(f.state(another).await.0, "succeeded");
 }
+
+#[tokio::test]
+async fn expired_capture_counts_and_is_kept_only_while_its_content_exists() {
+    if skip() {
+        return;
+    }
+    let f = Fixture::new().await;
+    let capture = crate::memory::capture::Capture::new(f.store.clone());
+    let (_, kept) = f.capture().await;
+    capture.finalize(&f.scope, &f.fence, kept).await.unwrap();
+    let (erased, gone) = f.capture().await;
+    capture.finalize(&f.scope, &f.fence, gone).await.unwrap();
+    sqlx::query("UPDATE memory_learning_queue SET expires_at=clock_timestamp()-interval '1 second' WHERE kind='memory.consolidate'")
+        .execute(&f.pool).await.unwrap();
+    f.worker.dispatch_background().await.unwrap();
+    let pipeline = || async {
+        crate::memory::health::Health::new(f.store.clone())
+            .health(&f.scope, &f.fence, true)
+            .await
+            .unwrap()["components"]["pipeline"]
+            .clone()
+    };
+    let before = pipeline().await;
+    assert_eq!(before["learning_expired"], 2);
+    assert_eq!(before["expired_captures_unsaved"], 2);
+    f.erase(erased.sources[0].lineage, None).await;
+    let after = pipeline().await;
+    assert_eq!(after["learning_expired"], 2);
+    assert_eq!(after["expired_captures_unsaved"], 1);
+    // Past retention, only the capture that still holds content keeps its row.
+    sqlx::query("UPDATE memory_learning_queue SET expires_at=now()-interval '31 days',payload=payload||jsonb_build_object('abandoned_at',now()-interval '31 days')")
+        .execute(&f.pool).await.unwrap();
+    f.worker.dispatch_background().await.unwrap();
+    let left: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT h.source_id FROM memory_learning_queue q JOIN memory_capture_handoffs h ON h.id::text=q.subject",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, [kept]);
+    assert_eq!(pipeline().await["expired_captures_unsaved"], 1);
+}

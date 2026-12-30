@@ -189,20 +189,99 @@ pub(super) fn stable(parts: &[&str]) -> Uuid {
     Uuid::from_bytes(b)
 }
 
+/// The connection of a sign-in (EX-295). Its steps ask one after the other, so
+/// they share one. Each is still a statement of its own and sees everything
+/// committed before it: there is no transaction around them.
+pub(super) struct SignIn {
+    pool: PgPool,
+    connection: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+}
+impl SignIn {
+    pub(super) fn new(pool: &PgPool) -> Self {
+        Self {
+            pool: pool.clone(),
+            connection: None,
+        }
+    }
+    pub(super) async fn connection(&mut self) -> Result<&mut sqlx::PgConnection, Failure> {
+        if self.connection.is_none() {
+            let connection = self.pool.acquire().await;
+            self.connection = Some(connection.map_err(|_| Failure::unavailable())?);
+        }
+        Ok(self.connection.as_mut().expect("just taken"))
+    }
+    /// Before work that takes a connection of its own: whoever holds one while
+    /// waiting for a second can wait forever.
+    fn put_back(&mut self) {
+        self.connection = None;
+    }
+    /// The transaction of the check that follows the sign-in.
+    pub(super) async fn begin(
+        self,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+        match self.connection {
+            Some(connection) => sqlx::Transaction::begin(connection, None).await,
+            None => self.pool.begin().await,
+        }
+    }
+}
+
+/// Tests write between two steps of a sign-in, without sleeps.
+pub(super) async fn step(_name: &'static str) {
+    #[cfg(test)]
+    if let Ok(step) = STEP.try_with(Clone::clone) {
+        step(_name).await;
+    }
+}
+#[cfg(test)]
+pub(super) type Step = std::sync::Arc<
+    dyn Fn(&'static str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+#[cfg(test)]
+tokio::task_local! { pub(super) static STEP: Step; }
+
+async fn host_owners(
+    signin: &mut SignIn,
+    account: Uuid,
+    kind: &str,
+    project: &str,
+) -> Result<Vec<(Uuid, Vec<String>, Vec<String>, bool)>, Failure> {
+    sqlx::query_as("SELECT b.id,g.capabilities,g.sensitivities,g.read_only FROM memory_facade_bindings b JOIN memory_facade_grants g ON g.binding_id=b.id AND g.actor_kind='owner' AND g.revoked_at IS NULL WHERE b.account_id=$1 AND b.revoked_at IS NULL AND b.scope_type=$2 AND ($2='global_user' OR b.upstream_project_id=$3) LIMIT 2")
+        .bind(account)
+        .bind(kind)
+        .bind(project)
+        .fetch_all(signin.connection().await?)
+        .await
+        .map_err(|_| Failure::unavailable())
+}
+
 impl Authority {
     /// The host credential's agent grant on the binding its scope selects, as
     /// `(credential, grant)`. Only a serving process accepts host credentials.
+    pub(super) async fn host_grant_on(
+        &self,
+        signin: &mut SignIn,
+        token_hash: &str,
+        headers: &HeaderMap,
+    ) -> Result<Option<(Uuid, Uuid)>, Failure> {
+        self.host_grant_for(signin, token_hash, headers, Purpose::Agent)
+            .await
+    }
+    #[cfg(test)]
     pub(super) async fn host_grant(
         &self,
         token_hash: &str,
         headers: &HeaderMap,
     ) -> Result<Option<(Uuid, Uuid)>, Failure> {
-        self.host_grant_for(token_hash, headers, Purpose::Agent)
+        self.host_grant_on(&mut SignIn::new(&self.pool), token_hash, headers)
             .await
     }
 
     async fn host_grant_for(
         &self,
+        signin: &mut SignIn,
         token_hash: &str,
         headers: &HeaderMap,
         purpose: Purpose,
@@ -213,7 +292,7 @@ impl Authority {
         let scope = HostScope::parse(headers)?;
         let row: Option<(Uuid, Uuid, time::OffsetDateTime, Option<time::OffsetDateTime>, bool)> = sqlx::query_as("SELECT c.id,c.account_id,c.expires_at,c.local_sync_authorized_at,c.approved_at IS NOT NULL FROM memory_host_credentials c JOIN memory_facade_accounts a ON a.id=c.account_id WHERE c.token_hash=$1 AND c.revoked_at IS NULL AND c.expires_at>clock_timestamp() AND security_authority_current(c.security_generation) AND a.revoked_at IS NULL")
             .bind(token_hash)
-            .fetch_optional(&self.pool)
+            .fetch_optional(signin.connection().await?)
             .await
             .map_err(|_| Failure::unavailable())?;
         let Some((credential, account, expires, local_sync, approved)) = row else {
@@ -224,10 +303,11 @@ impl Authority {
         if !approved {
             return Err(Failure::new(StatusCode::FORBIDDEN, "approval_required"));
         }
+        step("credential").await;
         // When this computer was last heard from, at most once a minute.
         sqlx::query("UPDATE memory_host_credentials SET last_seen_at=clock_timestamp() WHERE id=$1 AND (last_seen_at IS NULL OR last_seen_at<clock_timestamp()-interval '1 minute')")
             .bind(credential)
-            .execute(&self.pool)
+            .execute(signin.connection().await?)
             .await
             .map_err(|_| Failure::unavailable())?;
         if purpose == Purpose::LocalSync && local_sync.is_none() {
@@ -240,14 +320,16 @@ impl Authority {
         // Exactly one live binding with its owner grant, which bounds the
         // agent grant; an ambiguous scope selects nothing. A repository this
         // account has never used gets its project binding on first use.
-        let mut owners = self.host_owners(account, kind, project).await?;
+        let mut owners = host_owners(signin, account, kind, project).await?;
         if owners.is_empty() && kind == "project" {
+            signin.put_back();
             self.auto_project(account, project).await?;
-            owners = self.host_owners(account, kind, project).await?;
+            owners = host_owners(signin, account, kind, project).await?;
         }
         let [(binding, owner_caps, owner_sens, read_only)] = owners.as_slice() else {
             return Err(Failure::denied());
         };
+        step("owner").await;
         let caps: Vec<&str> = match purpose {
             Purpose::Agent => AGENT_CAPABILITIES
                 .iter()
@@ -285,9 +367,22 @@ impl Authority {
                 "agent",
             ),
         };
-        let mut tx = self
-            .pool
-            .begin()
+        const LINKED: &str = "SELECT EXISTS(SELECT 1 FROM memory_host_grants WHERE host_credential_id=$1 AND binding_id=$2 AND grant_id=$3)";
+        // Both inserts below do nothing once the link is there: it names its
+        // grant with a foreign key, and neither refreshes an existing row.
+        let known: bool = sqlx::query_scalar(LINKED)
+            .bind(credential)
+            .bind(binding)
+            .bind(grant)
+            .fetch_one(signin.connection().await?)
+            .await
+            .map_err(|_| Failure::unavailable())?;
+        if known {
+            step("link").await;
+            return Ok(Some((credential, grant)));
+        }
+        step("unlinked").await;
+        let mut tx = sqlx::Connection::begin(signin.connection().await?)
             .await
             .map_err(|_| Failure::unavailable())?;
         // Concurrent issuance can collide on token_hash, credential_id or
@@ -300,29 +395,19 @@ impl Authority {
         sqlx::query("INSERT INTO memory_host_grants(host_credential_id,binding_id,grant_id,purpose) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
             .bind(credential).bind(binding).bind(grant).bind(kind)
             .execute(&mut *tx).await.map_err(|_| Failure::unavailable())?;
-        let linked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_host_grants WHERE host_credential_id=$1 AND binding_id=$2 AND grant_id=$3)")
-            .bind(credential).bind(binding).bind(grant)
-            .fetch_one(&mut *tx).await.map_err(|_| Failure::unavailable())?;
+        let linked: bool = sqlx::query_scalar(LINKED)
+            .bind(credential)
+            .bind(binding)
+            .bind(grant)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| Failure::unavailable())?;
         tx.commit().await.map_err(|_| Failure::unavailable())?;
         if !linked {
             return Err(Failure::denied());
         }
+        step("link").await;
         Ok(Some((credential, grant)))
-    }
-
-    async fn host_owners(
-        &self,
-        account: Uuid,
-        kind: &str,
-        project: &str,
-    ) -> Result<Vec<(Uuid, Vec<String>, Vec<String>, bool)>, Failure> {
-        sqlx::query_as("SELECT b.id,g.capabilities,g.sensitivities,g.read_only FROM memory_facade_bindings b JOIN memory_facade_grants g ON g.binding_id=b.id AND g.actor_kind='owner' AND g.revoked_at IS NULL WHERE b.account_id=$1 AND b.revoked_at IS NULL AND b.scope_type=$2 AND ($2='global_user' OR b.upstream_project_id=$3) LIMIT 2")
-            .bind(account)
-            .bind(kind)
-            .bind(project)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|_| Failure::unavailable())
     }
 
     /// EX-18: the first use of an unknown repository by this account's host
@@ -396,12 +481,13 @@ impl Authority {
         headers: &HeaderMap,
     ) -> Result<ResolvedPrincipal, Failure> {
         let hash = crate::auth::hash_secret(bearer(headers)?);
+        let mut signin = SignIn::new(&self.pool);
         let (credential_id, grant_id) = self
-            .host_grant_for(&hash, headers, Purpose::LocalSync)
+            .host_grant_for(&mut signin, &hash, headers, Purpose::LocalSync)
             .await?
             .ok_or_else(Failure::denied)?;
-        let (scope, fence) = self.grant_principal(grant_id).await?;
-        self.recheck(&scope, &fence).await?;
+        let (scope, fence) = self.grant_principal_on(&mut signin, grant_id).await?;
+        self.recheck_on(signin, &scope, &fence).await?;
         Ok(ResolvedPrincipal {
             credential_class: CredentialClass::Agent,
             credential_id,

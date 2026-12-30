@@ -90,6 +90,7 @@ def codex_rollout(session, prompt):
     path = HOME / ".codex/sessions/2026/10/08" / f"rollout-2026-10-08T00-00-00-{session}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as f:
+        f.write(json.dumps({"type": "session_meta", "payload": {"id": session, "source": "cli"}}) + "\n")
         f.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user",
                             "content": [{"type": "input_text", "text": prompt}]}}) + "\n")
     return str(path)

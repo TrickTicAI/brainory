@@ -5,7 +5,7 @@ impl Worker {
     /// Claims at most one job. Expiry burns an attempt and applies backoff; it
     /// never lets an expired generation publish effects or renew itself.
     pub async fn claim(&self) -> Result<Option<Claim>> {
-        self.sweep().await?;
+        self.sweep_when_due().await?;
         // Bounded maintenance before selection. These rows need no content read.
         // A crashed generation waits at most 30s for lease expiry and 30s
         // for backoff, including later attempts, below the 120s recovery bound.
@@ -62,6 +62,18 @@ impl Worker {
             }
         }
         Ok(None)
+    }
+    /// The cleanup only removes what no job can use any more: every claim checks
+    /// its own grant, so a minute's delay lets nothing run. A failed cleanup is
+    /// due again at once.
+    async fn sweep_when_due(&self) -> Result<()> {
+        let last = *self.swept.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| at.elapsed() < SWEEP_EVERY) {
+            return Ok(());
+        }
+        self.sweep().await?;
+        *self.swept.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        Ok(())
     }
     pub async fn sweep(&self) -> Result<()> {
         if !self.enabled {

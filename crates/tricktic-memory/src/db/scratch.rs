@@ -293,3 +293,42 @@ fn nonce() -> u64 {
 }
 
 mod tests;
+
+/// How many sessions wait for this one to end its transaction, directly or
+/// behind another waiting session. Tests wait for this instead of for a time.
+pub(crate) async fn waiting_behind(pool: &super::PgPool, pid: i32) -> i64 {
+    sqlx::query_scalar("WITH RECURSIVE waiting(pid) AS (SELECT $1::int UNION SELECT a.pid FROM pg_stat_activity a JOIN waiting w ON w.pid=ANY(pg_blocking_pids(a.pid)) WHERE a.datname=current_database()) SELECT count(*)-1 FROM waiting")
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+/// Runs `other` until it waits for the session `pid`, then `release` beside it. A test fails
+/// here, and does not hang, when `other` ends without having waited.
+pub(crate) async fn once_waiting<T, R>(
+    pool: &super::PgPool,
+    pid: i32,
+    other: impl std::future::Future<Output = T>,
+    release: impl std::future::Future<Output = R>,
+) -> (T, R) {
+    let mut other = std::pin::pin!(other);
+    let waits = async {
+        while waiting_behind(pool, pid).await == 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        _ = &mut other => panic!("the other side ended without waiting"),
+        () = waits => {}
+    }
+    tokio::join!(other, release)
+}
+/// Whether the session that holds this transaction lock itself waits for
+/// another one, so that everyone who wants the lock waits for that one too.
+pub(crate) async fn holder_waits(pool: &super::PgPool, lock: String) -> bool {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks l WHERE l.locktype='advisory' AND l.objsubid=1 AND l.granted AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND ((l.classid::bigint<<32)|l.objid::bigint)=hashtextextended($1,24024) AND cardinality(pg_blocking_pids(l.pid))>0)")
+        .bind(lock)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}

@@ -153,6 +153,7 @@ impl ClaudeSubscription {
         Ok(adapters::Reply {
             value: output,
             observed_model: m.model.clone(),
+            billed_tokens: None,
             observed_revision: REVISION.into(),
             // CLI cost is API-equivalent usage, not a subscription invoice.
             // Never claim subscription jobs are unlimited or observed free.

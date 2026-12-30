@@ -115,7 +115,8 @@ async fn mem111_transition_categories_preserve_retry_and_fences() {
         }
         let timing: Value = sqlx::query_scalar("SELECT timing FROM memory_recall_observations WHERE binding_id=$1 ORDER BY created_at DESC LIMIT 1")
             .bind(binding).fetch_one(&f.pool).await.unwrap();
-        let attempts = if matches!(change, "corpus" | "model" | "repeated_model") {
+        // EX-295: a moved number alone ("corpus") is recorded, not repeated.
+        let attempts = if matches!(change, "model" | "repeated_model") {
             2
         } else {
             1

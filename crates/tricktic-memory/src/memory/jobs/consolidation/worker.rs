@@ -13,6 +13,8 @@ enum Completed {
     Distilled {
         job: Uuid,
         snapshot: Box<source::Snapshot>,
+        #[serde(default)]
+        corrections: Vec<owner::Selection>,
         options: Options,
         facts: Vec<wire::Fact>,
         dropped: usize,
@@ -56,6 +58,7 @@ impl registry::Handler for Handler {
             Completed::Distilled {
                 job,
                 snapshot,
+                corrections,
                 options,
                 facts,
                 dropped,
@@ -63,6 +66,9 @@ impl registry::Handler for Handler {
                 let current = source::load(tx, r, &options, self.reflection).await?;
                 if serde_json::to_value(&current)? != serde_json::to_value(&snapshot)? {
                     return Err(jobs::Error::Conflict);
+                }
+                if !self.reflection && !options.direct_handoff && options.binding_applicability {
+                    owner::save(tx, r, &current, corrections).await?;
                 }
                 sqlx::query("INSERT INTO memory_consolidation_runs(job_id,tenant_id,binding_id,actor_id,reflection,reference,snapshot,options,facts,fact_count,dropped,lineages,incarnations,sensitivity,embedding_space) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)")
                     .bind(job).bind(r.scope.tenant_id).bind(r.scope.binding_id).bind(r.scope.actor_id).bind(self.reflection).bind(serde_json::to_value(r)?).bind(serde_json::to_value(&snapshot)?).bind(serde_json::to_value(&options)?).bind(serde_json::to_value(&facts)?).bind(facts.len() as i32).bind(dropped as i32)
@@ -221,10 +227,11 @@ impl Handler {
         let completed = if ctx.checkpoint() == 0 {
             a.commit().await.map_err(|e| failure(e.into()))?;
             // Retired task/run lanes retain source evidence without inference.
+            let mut corrections = Vec::new();
             let (facts, dropped) = if matches!(r.scope.scope_type.as_str(), "task" | "run") {
                 (vec![], 0)
             } else {
-                let reply = ctx
+                let mut reply = ctx
                     .model(
                         self.service.distill.as_ref(),
                         "memory.distill",
@@ -232,6 +239,13 @@ impl Handler {
                     )
                     .await?;
                 {
+                    if let Some(value) = reply["output"]
+                        .as_object_mut()
+                        .and_then(|o| o.remove("owner_corrections"))
+                    {
+                        corrections =
+                            serde_json::from_value(value).map_err(|_| Failure::Permanent)?;
+                    }
                     let (mut facts, dropped) = wire::facts(reply).map_err(failure)?;
                     // One fact whose quoted evidence is not in the admitted
                     // source is dropped and counted. It never fails the run:
@@ -249,6 +263,7 @@ impl Handler {
                 result: serde_json::to_value(Completed::Distilled {
                     job: ctx.job_id(),
                     snapshot: Box::new(snapshot),
+                    corrections,
                     options,
                     facts,
                     dropped,

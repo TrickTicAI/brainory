@@ -67,7 +67,8 @@ class NativeEvidenceTests(unittest.TestCase):
 
     def invoke(self, payload=None, provider='codex'):
         payload = payload or self.payload
-        def session(p, agent):
+        def session(p, agent, confirms):
+            self.assertTrue(confirms)
             query, source = automatic_context.boundary_query(p, 'fixture', agent)
             result = memory.recall({'automatic': True, 'automatic_event_id': uid(),
                 'query': query, 'query_source': source, 'budget': {'max_chars': 1200}},

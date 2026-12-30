@@ -230,7 +230,9 @@ async fn handoffs(pool: &sqlx::PgPool, binding: Uuid) -> i64 {
 #[tokio::test]
 async fn native_client_serves_project_and_global_memory_for_host_sessions() {
     let (pool, _scratch) = crate::db::scratch::ScratchDatabase::migrated("hostsessions").await;
-    sqlx::query("UPDATE memory_usefulness_grading SET enabled=true WHERE singleton")
+    // Several agents find the same memory here; each session's own link counts,
+    // not the time between two grades of one memory (EX-300).
+    sqlx::query("UPDATE memory_usefulness_grading SET enabled=true,regrade_after=interval '0' WHERE singleton")
         .execute(&pool)
         .await
         .unwrap();
@@ -861,4 +863,379 @@ fn host_recall_identity_requires_complete_nonconflicting_evidence() {
     assert!(host::recall_session(&headers, Uuid::new_v4(), &mut linked).is_err());
     headers.insert("x-memory-session-agent", "unknown".parse().unwrap());
     assert!(host::recall_session(&headers, binding, &mut body.clone()).is_err());
+}
+
+#[tokio::test]
+async fn both_hosts_confirm_both_scope_results_over_http() {
+    let (pool, _scratch) = crate::db::scratch::ScratchDatabase::migrated("hookconfirmation").await;
+    let mine = account(&pool).await;
+    let (_, token) = host_credential(&pool, mine.tenant, "current").await;
+    let serving = Authority::with_context(RuntimeAuthority::serving(pool.clone()));
+    let grant = sqlx::query_scalar(
+        "SELECT id FROM memory_facade_grants WHERE binding_id=$1 AND actor_kind='owner'",
+    )
+    .bind(mine.global)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (scope, fence) = serving.grant_principal(grant).await.unwrap();
+    // Exercise the multiline conflict group from standing::delivery::line with
+    // real owner certifications, short handles and full receipt identities.
+    for content in ["- First rule.\n- Second rule.", "Alternative rule."] {
+        let reply = Box::pin(serving.execute(Dispatch {
+            contract_version: ADAPTER_VERSION.into(),
+            request_id: Uuid::new_v4(),
+            scope: scope.clone(),
+            fence: fence.clone(),
+            method: "POST".into(),
+            path: "/api/memory/v1/standing-instructions".into(),
+            query: None,
+            body: json!({"content":content,"durable_instruction":{"version":1,"key":"fixture",
+                "intent":"owner_instruction","reason":"Owner rules.","qualifications":"Only at work."}}),
+            idempotency_key: Some(Uuid::new_v4().to_string()),
+            expected_revision: None,
+            stream_cursor: None,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(reply.status, 200);
+    }
+    sqlx::query("INSERT INTO memory_account_standing_defaults(account_id,enabled,max_bytes) VALUES($1,true,8000)")
+        .bind(mine.tenant).execute(&pool).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = serving.router();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let result = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("python3")
+            .args([
+                "-B",
+                "-c",
+                "from test_events import standing_host_fixture; standing_host_fixture()",
+                &mine.project_id,
+            ])
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../clients/agent"))
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap())
+            .env("TRICKTIC_TEST_URL", url)
+            .env("TRICKTIC_TEST_TOKEN", token)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert!(result.status.success());
+    // Each first prompt pairs an empty project leg with two global entries.
+    // The unchanged prompt confirms two empty legs without repeating either.
+    // A lost start confirms nothing; the prompt after it pairs them again.
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT count(DISTINCT e.id),count(r.confirmed_at),
+                count(*) FILTER(WHERE r.binding_id=$1 AND r.emitted_positions=ARRAY[1,2]
+                  AND memory_output_items(r)=r.selection AND r.selection->0->>'section'='standing'),
+                count(*) FILTER(WHERE r.emitted_positions='{}' AND memory_output_items(r)='[]')
+         FROM memory_retrieval_receipts r JOIN memory_recall_events e ON e.id=r.composition_id
+         WHERE r.hook AND e.acknowledged_at IS NOT NULL",
+    )
+    .bind(mine.global)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (6, 12, 4, 8));
+}
+
+// ---- EX-295: the steps of a sign-in ---------------------------------------
+
+const STEPS: [&str; 4] = ["credential", "owner", "link", "principal"];
+
+async fn binding(a: &Authority, token: &str, scope: &str) -> StatusCode {
+    call(a, "GET", "/api/memory/v1/binding", token, Some(scope), None)
+        .await
+        .0
+}
+
+/// One sign-in during which `sql` ($1 the credential, $2 the binding) runs once,
+/// committed, right after the step `at`.
+pub(super) async fn signing_in<T>(
+    pool: &sqlx::PgPool,
+    ids: (Uuid, Uuid),
+    at: &'static str,
+    sql: &'static str,
+    request: impl std::future::Future<Output = T>,
+) -> T {
+    let pool = pool.clone();
+    let hook: host::Step = std::sync::Arc::new(move |name| {
+        let pool = pool.clone();
+        Box::pin(async move {
+            if name == at {
+                sqlx::query(sql)
+                    .bind(ids.0)
+                    .bind(ids.1)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        })
+    });
+    host::STEP.scope(hook, request).await
+}
+
+#[tokio::test]
+async fn a_revocation_between_two_steps_of_a_sign_in_is_noticed() {
+    let pool = crate::db::test_support::test_pool().await.unwrap();
+    let serving = Authority::with_context(RuntimeAuthority::serving(pool.clone()));
+    // What is withdrawn, then for a known computer and for its first use: the
+    // answers of the sign-in it happens in, for each step, and of the next one.
+    // Recorded from the code before the steps shared a connection.
+    type Seen = ([u16; 4], [u16; 4]);
+    // The two last ones follow from its statements, which are the same ones.
+    let cases: [(&str, &str, Seen, Seen); 8] = [
+        ("credential", "UPDATE memory_host_credentials SET revoked_at=clock_timestamp() WHERE id=$1 AND $2::uuid IS NOT NULL",
+            ([200, 200, 200, 200], [403, 403, 403, 403]),
+            ([200, 200, 200, 200], [403, 403, 403, 403]),
+        ),
+        ("agent grant", "UPDATE memory_facade_grants SET revoked_at=clock_timestamp() WHERE id IN (SELECT grant_id FROM memory_host_grants WHERE host_credential_id=$1) AND binding_id=$2",
+            ([403, 403, 403, 404], [403, 403, 403, 403]),
+            ([200, 200, 403, 404], [200, 200, 403, 403]),
+        ),
+        ("owner grant", "UPDATE memory_facade_grants SET revoked_at=clock_timestamp() WHERE $1::uuid IS NOT NULL AND binding_id=$2 AND actor_kind='owner'",
+            ([403, 200, 200, 200], [403, 403, 403, 403]),
+            ([403, 200, 200, 200], [403, 403, 403, 403]),
+        ),
+        ("binding", "UPDATE memory_facade_bindings SET revoked_at=clock_timestamp() WHERE $1::uuid IS NOT NULL AND id=$2",
+            ([403, 403, 403, 404], [403, 403, 403, 403]),
+            ([403, 403, 403, 404], [403, 403, 403, 403]),
+        ),
+        ("link", "DELETE FROM memory_host_grants WHERE host_credential_id=$1 AND binding_id=$2",
+            ([200, 200, 200, 200], [200, 200, 200, 200]),
+            ([200, 200, 200, 200], [200, 200, 200, 200]),
+        ),
+        ("grant and link", "DELETE FROM memory_facade_grants WHERE id IN (SELECT grant_id FROM memory_host_grants WHERE host_credential_id=$1) AND binding_id=$2",
+            ([200, 200, 403, 404], [200, 200, 200, 200]),
+            ([200, 200, 403, 404], [200, 200, 200, 200]),
+        ),
+        ("grant runs out", "UPDATE memory_facade_grants SET expires_at=clock_timestamp() WHERE id IN (SELECT grant_id FROM memory_host_grants WHERE host_credential_id=$1) AND binding_id=$2",
+            ([403, 403, 403, 404], [403, 403, 403, 403]),
+            ([200, 200, 403, 404], [200, 200, 403, 403]),
+        ),
+        ("account", "UPDATE memory_facade_accounts SET revoked_at=clock_timestamp() WHERE id=(SELECT account_id FROM memory_host_credentials WHERE id=$1) AND $2::uuid IS NOT NULL",
+            ([403, 403, 403, 404], [403, 403, 403, 403]),
+            ([403, 403, 403, 404], [403, 403, 403, 403]),
+        ),
+    ];
+    for (what, sql, on_known, on_first) in cases {
+        for (known, expected) in [(true, on_known), (false, on_first)] {
+            let mut during = vec![];
+            let mut next = vec![];
+            for at in STEPS {
+                let mine = account(&pool).await;
+                let (id, token) = host_credential(&pool, mine.tenant, "current").await;
+                let scope = format!("project:{}", mine.project_id);
+                if known {
+                    assert_eq!(binding(&serving, &token, &scope).await, StatusCode::OK);
+                }
+                let ids = (id, mine.project);
+                during.push(
+                    signing_in(&pool, ids, at, sql, binding(&serving, &token, &scope))
+                        .await
+                        .as_u16(),
+                );
+                next.push(binding(&serving, &token, &scope).await.as_u16());
+            }
+            assert_eq!(
+                (during.as_slice(), next.as_slice()),
+                (expected.0.as_slice(), expected.1.as_slice()),
+                "{what}, known: {known}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn two_first_sign_ins_at_one_moment_make_one_link() {
+    let pool = crate::db::test_support::test_pool().await.unwrap();
+    let mine = account(&pool).await;
+    let (id, token) = host_credential(&pool, mine.tenant, "current").await;
+    let serving = Authority::with_context(RuntimeAuthority::serving(pool.clone()));
+    let scope = format!("project:{}", mine.project_id);
+    let both = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let hook: host::Step = std::sync::Arc::new(move |name| {
+        let both = both.clone();
+        Box::pin(async move {
+            // Both have looked, and neither found a link: they do collide.
+            if name == "unlinked" {
+                both.wait().await;
+            }
+        })
+    });
+    let (one, two) = tokio::join!(
+        host::STEP.scope(hook.clone(), binding(&serving, &token, &scope)),
+        host::STEP.scope(hook, binding(&serving, &token, &scope)),
+    );
+    assert_eq!((one, two), (StatusCode::OK, StatusCode::OK));
+    for table in [
+        "memory_host_grants WHERE host_credential_id=$1",
+        "memory_facade_grants WHERE id IN (SELECT grant_id FROM memory_host_grants WHERE host_credential_id=$1)",
+    ] {
+        let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1, "{table}");
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_gives_its_only_connection_back_clean() {
+    let observer = crate::db::test_support::test_pool().await.unwrap();
+    // One connection, and without the reset that db.rs runs on each return: the
+    // sign-in may not wait for a second one, and between two statements it leaves
+    // nothing to clean up. Only a cancel inside BEGIN needs that reset, here as
+    // for every `pool.begin()`; the next test holds it.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*observer.connect_options()).clone())
+        .await
+        .unwrap();
+    let mine = account(&observer).await;
+    let (_, token) = host_credential(&observer, mine.tenant, "current").await;
+    let serving = Authority::with_context(RuntimeAuthority::serving(pool.clone()));
+    let scope = format!("project:{}", mine.project_id);
+    let clean = || async {
+        let mut connection = pool.acquire().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        let state: String = sqlx::query_scalar("SELECT state FROM pg_stat_activity WHERE pid=$1")
+            .bind(pid)
+            .fetch_one(&observer)
+            .await
+            .unwrap();
+        assert_eq!(state, "idle");
+    };
+    // The first use of a repository creates its project on the way.
+    let unknown = format!(
+        "project:repo-{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    );
+    for scope in [&scope, &unknown, &scope] {
+        assert_eq!(binding(&serving, &token, scope).await, StatusCode::OK);
+        clean().await;
+    }
+    // The two other kinds of credentials: the ADE's service and an agent's own.
+    let (service, agent) = (
+        format!("s-{}", Uuid::new_v4()),
+        format!("a-{}", Uuid::new_v4()),
+    );
+    sqlx::query("INSERT INTO memory_service_credentials(id,grant_id,token_hash,expires_at) SELECT gen_random_uuid(),id,$2,now()+interval '1 hour' FROM memory_facade_grants WHERE binding_id=$1 AND actor_kind='owner'")
+        .bind(mine.project).bind(crate::auth::hash_secret(&service)).execute(&observer).await.unwrap();
+    sqlx::query("INSERT INTO memory_facade_grants(id,binding_id,actor_id,actor_kind,token_hash,credential_id,capabilities,sensitivities,read_only,expires_at) VALUES($1,$2,$3,'agent',$4,$1,ARRAY['recall'],ARRAY['normal'],false,now()+interval '1 hour')")
+        .bind(Uuid::new_v4()).bind(mine.project).bind(Uuid::new_v4()).bind(crate::auth::hash_secret(&agent)).execute(&observer).await.unwrap();
+    for (bearer, adapter) in [(&service, true), (&agent, false)] {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {bearer}").parse().unwrap(),
+        );
+        let signed_in = serving.principal(&headers, adapter).await.ok().unwrap();
+        assert_eq!(signed_in.scope.binding_id, mine.project);
+        clean().await;
+        assert!(serving.principal(&headers, !adapter).await.is_err());
+        clean().await;
+    }
+    // Refused.
+    assert_ne!(
+        binding(&serving, "memhost_unknown", &scope).await,
+        StatusCode::OK
+    );
+    clean().await;
+    // Cancelled after each step, for a known computer and on a first use.
+    for at in STEPS {
+        for known in [true, false] {
+            let token = if known {
+                token.clone()
+            } else {
+                host_credential(&observer, mine.tenant, "current").await.1
+            };
+            let reached = std::sync::Arc::new(tokio::sync::Notify::new());
+            let told = reached.clone();
+            let hook: host::Step = std::sync::Arc::new(move |name| {
+                let told = told.clone();
+                Box::pin(async move {
+                    if name == at {
+                        told.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                })
+            });
+            tokio::select! {
+                _ = host::STEP.scope(hook, binding(&serving, &token, &scope)) => panic!("not reached: {at}"),
+                () = reached.notified() => {}
+            }
+            clean().await;
+            assert_eq!(binding(&serving, &token, &scope).await, StatusCode::OK);
+        }
+    }
+}
+
+/// Cancelled before BEGIN is answered, sqlx does not know yet that a transaction is
+/// open and sends no ROLLBACK. The reset of db.rs on the return to the pool ends it.
+#[tokio::test]
+async fn a_sign_in_cancelled_inside_begin_leaves_no_transaction() {
+    let observer = crate::db::test_support::test_pool().await.unwrap();
+    let pool = crate::db::test_support::test_pool().await.unwrap();
+    loop {
+        let mut signin = host::SignIn::new(&pool);
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(signin.connection().await.ok().unwrap())
+            .await
+            .unwrap();
+        let cancelled = {
+            let mut begin = Box::pin(signin.begin());
+            // Polled once: BEGIN is sent. Its answer is hardly ever there already.
+            tokio::select! {
+                biased;
+                _ = &mut begin => false,
+                () = std::future::ready(()) => true,
+            }
+        };
+        while pool.num_idle() < pool.size() as usize {
+            tokio::task::yield_now().await;
+        }
+        let open: Option<bool> =
+            sqlx::query_scalar("SELECT xact_start IS NOT NULL FROM pg_stat_activity WHERE pid=$1")
+                .bind(pid)
+                .fetch_optional(&observer)
+                .await
+                .unwrap();
+        assert_ne!(open, Some(true));
+        if cancelled {
+            break;
+        }
+    }
+}
+
+/// A revocation that is not committed yet: the sign-in waits for it at its last check
+/// and is refused there. Before EX-295 it waited earlier and was refused with 403.
+#[tokio::test]
+async fn a_sign_in_waits_for_an_open_revocation_and_is_refused() {
+    let pool = crate::db::test_support::test_pool().await.unwrap();
+    let mine = account(&pool).await;
+    let (id, token) = host_credential(&pool, mine.tenant, "current").await;
+    let serving = Authority::with_context(RuntimeAuthority::serving(pool.clone()));
+    let scope = format!("project:{}", mine.project_id);
+    assert_eq!(binding(&serving, &token, &scope).await, StatusCode::OK);
+    let mut revocation = pool.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *revocation)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE memory_facade_grants SET revoked_at=clock_timestamp() WHERE id IN (SELECT grant_id FROM memory_host_grants WHERE host_credential_id=$1)")
+        .bind(id).execute(&mut *revocation).await.unwrap();
+    let sign_in = binding(&serving, &token, &scope);
+    let commit = async { revocation.commit().await.unwrap() };
+    let (status, ()) = crate::db::scratch::once_waiting(&pool, holder, sign_in, commit).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

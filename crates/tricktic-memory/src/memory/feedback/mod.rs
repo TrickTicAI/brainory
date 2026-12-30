@@ -114,7 +114,7 @@ impl Feedback {
         }
         let record: Record = serde_json::from_value(row.payload)?;
         a.authorize_record(&record)?;
-        let receipt = sqlx::query("SELECT actor_id,session_id FROM memory_retrieval_receipts WHERE id=$1 AND binding_id=$2 AND purpose='recall' AND learning_allowed AND NOT withheld AND NOT invalidated AND selection @> $3")
+        let receipt = sqlx::query("SELECT actor_id,session_id FROM memory_retrieval_receipts WHERE id=$1 AND binding_id=$2 AND purpose='recall' AND learning_allowed AND NOT withheld AND NOT invalidated AND memory_output_items(memory_retrieval_receipts) @> $3")
             .bind(label.receipt_id).bind(s.binding_id).bind(json!([{"id":label.item_id,"revision":label.expected_revision}]))
             .fetch_optional(&mut *a.tx).await?.ok_or(Error::Denied)?;
         if judge.is_none()
@@ -226,9 +226,6 @@ pub(in crate::memory) async fn receipt(
     sqlx::query("UPDATE memory_retrieval_receipts SET query_cluster=$2,query_text=$3,snapshot=$4,session_id=$5,hook=$6,learning_allowed=$7,recall_request=$8,purpose=CASE WHEN $9 THEN 'internal' ELSE purpose END,traffic=$10 WHERE id=$1")
         .bind(id).bind(if eligible {policy::memory_query_cluster(&q.query)} else {None})
         .bind(eligible.then_some(&q.query)).bind(eligible.then_some(snapshot)).bind(q.session_id).bind(hook).bind(eligible).bind(eligible.then(||json!(q))).bind(excluded).bind(traffic).execute(&mut *a.tx).await?;
-    if eligible {
-        signals::repeat(a, id).await?;
-    }
     Ok(())
 }
 

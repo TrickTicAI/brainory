@@ -17,11 +17,14 @@ pub mod report;
 mod schedule;
 pub mod scorecard;
 mod series;
+#[cfg(test)]
+mod tests;
 use crate::memory::{
     domain::Record,
     retrieval::{Purpose, Retrieval},
     store::items::{Access, Error, ItemStore, Result},
 };
+type AlarmTx = sqlx::Transaction<'static, sqlx::Postgres>;
 pub use cases::Case;
 use memory_protocol::{
     memory::{
@@ -54,7 +57,7 @@ impl Quality {
             .store
             .access(s, f, "memory.inspect", false)
             .await?;
-        let rows:Vec<(Value,Value,Value,bool,Value)>=sqlx::query_as("SELECT r.recall_request,r.snapshot,jsonb_agg(jsonb_build_object('item_id',l.item_id,'verdict',l.signal,'note',coalesce(l.reason,''),'title',coalesce(v.payload->>'title',''),'scope_type',v.payload->>'scope_type','scope_id',v.payload->>'scope_id','status',v.status,'is_latest',v.is_latest) ORDER BY l.item_id),r.hook,r.selection FROM memory_retrieval_receipts r JOIN memory_feedback_eligible l ON l.receipt_id=r.id JOIN memory_item_versions v ON v.tenant_id=l.tenant_id AND v.id=l.item_id WHERE r.binding_id=$1 AND r.recall_request IS NOT NULL AND r.snapshot IS NOT NULL AND l.source='judged.v1' AND l.signal IN ('positive','negative','mixed') AND v.sensitivity=ANY($2) AND r.created_at>clock_timestamp()-interval '30 days' GROUP BY r.id ORDER BY r.created_at DESC,r.id LIMIT 200")
+        let rows:Vec<(Value,Value,Value,bool,Value)>=sqlx::query_as("SELECT r.recall_request,r.snapshot,jsonb_agg(jsonb_build_object('item_id',l.item_id,'verdict',l.signal,'note',coalesce(l.reason,''),'title',coalesce(v.payload->>'title',''),'scope_type',v.payload->>'scope_type','scope_id',v.payload->>'scope_id','status',v.status,'is_latest',v.is_latest) ORDER BY l.item_id),r.hook,memory_output_items(r) FROM memory_retrieval_receipts r JOIN memory_feedback_eligible l ON l.receipt_id=r.id JOIN memory_item_versions v ON v.tenant_id=l.tenant_id AND v.id=l.item_id WHERE r.binding_id=$1 AND r.recall_request IS NOT NULL AND r.snapshot IS NOT NULL AND l.source='judged.v1' AND l.signal IN ('positive','negative','mixed') AND v.sensitivity=ANY($2) AND r.created_at>clock_timestamp()-interval '30 days' GROUP BY r.id ORDER BY r.created_at DESC,r.id LIMIT 200")
             .bind(s.binding_id).bind(&s.sensitivities).fetch_all(&mut *a.tx).await?;
         a.commit().await?;
         let total = rows.len();
@@ -200,9 +203,9 @@ impl Quality {
         });
         Ok(report)
     }
-    async fn managed_cli_stale(a: &mut Access) -> Result<bool> {
+    async fn managed_cli_stale(tx: &mut AlarmTx, binding: Uuid) -> Result<bool> {
         Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_managed_clis c JOIN memory_facade_bindings b ON b.account_id=c.account_id WHERE b.id=$1 AND coalesce((c.state->>'checked')::bigint,extract(epoch FROM b.registered_at)::bigint) < extract(epoch FROM clock_timestamp())::bigint-10800)")
-            .bind(a.scope.binding_id).fetch_one(&mut *a.tx).await?)
+            .bind(binding).fetch_one(&mut **tx).await?)
     }
     pub async fn alarms(&self, s: &Scope, f: &Fence) -> Result<Value> {
         let mut a = self
@@ -214,64 +217,20 @@ impl Quality {
    .bind(s.binding_id).fetch_all(&mut *a.tx).await?;
         // These content-free alarms are evaluated on read as well as the daily
         // pulse, so a failed/disabled schedule cannot hide a background stall.
-        let background = Self::background_status(&mut a).await?;
-        let cli_stale = Self::managed_cli_stale(&mut a).await?;
-        let to = OffsetDateTime::now_utc();
-        for (code, active) in [
-            ("managed_cli_check_stale", cli_stale),
-            (
-                "judge_latency_over_one_hour",
-                Self::late_judges(&mut a, to).await?,
-            ),
-            (
-                "capture_save_needs_review",
-                Self::unsaved_capture_parts(&mut a).await?,
-            ),
-            ("background_model_stalled", background["stalled"] == true),
-            (
-                "background_account_limited",
-                background["paused_accounts"]
-                    .as_array()
-                    .is_some_and(|v| !v.is_empty()),
-            ),
-        ] {
-            if let Some(value) = values.iter_mut().find(|v| v["code"] == code) {
-                value["active"] = json!(active);
-            } else {
-                values
-                    .push(json!({"code":code,"active":active,"first_seen":null,"changed_at":null}));
-            }
-        }
-        let stalled = Self::usefulness_stalled(&mut a, to).await?;
-        if let Some(value) = values
-            .iter_mut()
-            .find(|v| v["code"] == "usefulness_judge_stalled")
-        {
-            value["active"] = json!(stalled);
-        } else {
-            values.push(json!({"code":"usefulness_judge_stalled","active":stalled,"first_seen":null,"changed_at":null}));
-        }
-        let reliability = Self::reliability(
-            &mut a,
-            to.date().with_time(time::Time::MIDNIGHT).assume_utc(),
-            to,
-        )
-        .await?;
-        for (code, active) in reliability["alarms"].as_object().unwrap() {
-            if let Some(value) = values.iter_mut().find(|v| v["code"] == *code) {
-                value["active"] = active.clone();
-            } else {
-                values
-                    .push(json!({"code":code,"active":active,"first_seen":null,"changed_at":null}));
-            }
-        }
-        let automatic = Self::automatic_health(&mut a, to).await?;
-        if let Some(value) = values.iter_mut().find(|v| v["code"] == automatic::CODE) {
-            value["active"] = automatic["near_empty"].clone();
-        } else {
-            values.push(json!({"code":automatic::CODE,"active":automatic["near_empty"],"first_seen":null,"changed_at":null}));
-        }
-        for (code, active) in audit_status::states(&mut a.tx, s.binding_id, to).await? {
+        let states = Self::alarm_states(&mut a.tx, s.binding_id, OffsetDateTime::now_utc()).await?;
+        // A rule that did not finish shows what the last sweep stored.
+        let missing = states.codes.get("retrieval_no_data").copied();
+        let missing = missing.unwrap_or_else(|| {
+            values
+                .iter()
+                .any(|v| v["code"] == "retrieval_no_data" && v["active"] == true)
+        });
+        let enabled: bool =
+            sqlx::query_scalar("SELECT enabled FROM memory_usefulness_grading WHERE singleton")
+                .fetch_one(&mut *a.tx)
+                .await?;
+        let sample: Option<String> = sqlx::query_scalar("SELECT state FROM memory_quality_runs WHERE binding_id=$1 AND kind='live_v1' ORDER BY day DESC LIMIT 1").bind(s.binding_id).fetch_optional(&mut *a.tx).await?;
+        for (code, active) in states.codes {
             if let Some(value) = values.iter_mut().find(|v| v["code"] == code) {
                 value["active"] = json!(active);
             } else {
@@ -287,7 +246,7 @@ impl Quality {
         .await?;
         a.commit().await?;
         Ok(
-            json!({"alarms":values,"schedule":state,"status":if state.is_none(){"unconfigured"}else{"configured"}}),
+            json!({"alarms":values,"checker_enabled":enabled,"usefulness_judge":if enabled {"enabled"} else {"disabled"},"retrieval_sample":sample,"missing_grade_telemetry":missing,"schedule":state,"status":if state.is_none(){"unconfigured"}else{"configured"}}),
         )
     }
 }

@@ -19,20 +19,17 @@ async fn concurrent_session_recalls_keep_learning_writes_and_read_only_sharing()
         .await
         .unwrap();
     let first_query = session_query();
-    let held = f
-        .retrieval
-        .query_gate(&f.scope, &f.fence, &first_query, false, Purpose::Recall)
-        .await
-        .unwrap();
-    // A learning recall must wait before reading its source snapshot, never
-    // admit another shared reader that will also try to upgrade at delivery.
-    assert!(tokio::time::timeout(
-        Duration::from_millis(100),
+    let held = f.retrieval.gate(&f.scope, &f.fence).await.unwrap();
+    // EX-298: learning recalls share admission too. Nothing in a lookup
+    // upgrades this lock.
+    tokio::time::timeout(
+        Duration::from_secs(20),
         f.retrieval
-            .query_gate(&f.scope, &f.fence, &session_query(), false, Purpose::Recall)
+            .recall(&f.scope, &f.fence, session_query(), false),
     )
     .await
-    .is_err());
+    .expect("another open lookup cannot hold up a learning recall")
+    .unwrap();
     held.commit().await.unwrap();
     let (one, two) = tokio::join!(
         f.retrieval.recall(&f.scope, &f.fence, first_query, false),
@@ -60,11 +57,8 @@ async fn concurrent_session_recalls_keep_learning_writes_and_read_only_sharing()
     .fetch_one(&f.pool)
     .await
     .unwrap();
-    assert_eq!(receipts, 3);
-    assert_eq!(
-        feedback, 2,
-        "both concurrent recalls preserve repeat-session learning"
-    );
+    assert_eq!(receipts, 4);
+    assert_eq!(feedback, 0, "a repeat is derived from receipts, not stored");
     sqlx::query("UPDATE memory_item_store_state SET mode='read_only',policy_epochs=ARRAY[3,1,1] WHERE binding_id=$1")
         .bind(f.scope.binding_id)
         .execute(&f.pool)
@@ -72,11 +66,7 @@ async fn concurrent_session_recalls_keep_learning_writes_and_read_only_sharing()
         .unwrap();
     f.fence.mode = Mode::ReadOnly;
     f.fence.policy_epochs[0] = 3;
-    let held = f
-        .retrieval
-        .query_gate(&f.scope, &f.fence, &session_query(), false, Purpose::Recall)
-        .await
-        .unwrap();
+    let held = f.retrieval.gate(&f.scope, &f.fence).await.unwrap();
     // A session ID alone must not serialize read-only recalls.
     tokio::time::timeout(
         Duration::from_secs(1),

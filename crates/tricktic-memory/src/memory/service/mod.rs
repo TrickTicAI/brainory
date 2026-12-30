@@ -255,8 +255,11 @@ impl Authority {
         headers: &HeaderMap,
         adapter: bool,
     ) -> Result<ResolvedPrincipal, Failure> {
-        let principal = self.principal_scope(headers, adapter).await?;
-        self.recheck(&principal.scope, &principal.fence).await?;
+        let mut signin = host::SignIn::new(&self.pool);
+        let principal = self.principal_on(&mut signin, headers, adapter).await?;
+        host::step("principal").await;
+        self.recheck_on(signin, &principal.scope, &principal.fence)
+            .await?;
         Ok(principal)
     }
 
@@ -268,6 +271,15 @@ impl Authority {
         headers: &HeaderMap,
         adapter: bool,
     ) -> Result<ResolvedPrincipal, Failure> {
+        self.principal_on(&mut host::SignIn::new(&self.pool), headers, adapter)
+            .await
+    }
+    async fn principal_on(
+        &self,
+        signin: &mut host::SignIn,
+        headers: &HeaderMap,
+        adapter: bool,
+    ) -> Result<ResolvedPrincipal, Failure> {
         if !self.context.enabled() && !self.context.is_closed_preparation() {
             return Err(Failure::unavailable());
         }
@@ -276,21 +288,21 @@ impl Authority {
         let hash = crate::auth::hash_secret(bearer(headers)?);
         let identity: Option<(Uuid, Uuid)> = if adapter {
             sqlx::query_as("SELECT c.id,c.grant_id FROM memory_service_credentials c JOIN memory_facade_grants g ON g.id=c.grant_id WHERE c.token_hash=$1 AND c.revoked_at IS NULL AND c.expires_at>clock_timestamp() AND security_authority_current(c.security_generation) AND g.actor_kind='owner'")
-                .bind(hash).fetch_optional(&self.pool).await.map_err(|_| Failure::unavailable())?
+                .bind(hash).fetch_optional(signin.connection().await?).await.map_err(|_| Failure::unavailable())?
         } else if headers.contains_key(host::SCOPE_HEADER) {
             // EX-10: a host credential names its scope; never an agent bearer.
-            self.host_grant(&hash, headers).await?
+            self.host_grant_on(signin, &hash, headers).await?
         } else {
             sqlx::query_as(
                 "SELECT credential_id,id FROM memory_facade_grants WHERE token_hash=$1 AND actor_kind='agent'",
             )
             .bind(hash)
-            .fetch_optional(&self.pool)
+            .fetch_optional(signin.connection().await?)
             .await
             .map_err(|_| Failure::unavailable())?
         };
         let (credential_id, grant) = identity.ok_or_else(Failure::denied)?;
-        let (scope, fence) = self.grant_principal(grant).await?;
+        let (scope, fence) = self.grant_principal_on(signin, grant).await?;
         if let Some(binding) = headers.get("x-memory-binding") {
             if binding.to_str().ok().and_then(|v| v.parse::<Uuid>().ok()) != Some(scope.binding_id)
             {
@@ -313,8 +325,16 @@ impl Authority {
     /// binding, account, authority and store-state check. Shared by every
     /// credential class; none of them supplies its own scope.
     async fn grant_principal(&self, grant: Uuid) -> Result<(Scope, Fence), Failure> {
+        self.grant_principal_on(&mut host::SignIn::new(&self.pool), grant)
+            .await
+    }
+    async fn grant_principal_on(
+        &self,
+        signin: &mut host::SignIn,
+        grant: Uuid,
+    ) -> Result<(Scope, Fence), Failure> {
         let row = sqlx::query("SELECT a.id AS tenant_id,g.actor_id,v.installation_id,v.id AS authority_id,v.epoch,b.id AS binding_id,b.revision AS binding_revision,b.repository_id,b.scope_type,a.upstream_owner_id,b.upstream_project_id,g.actor_kind,g.revision AS grant_revision,g.capabilities,g.sensitivities,g.read_only,s.policy_epochs,s.permission_revision,s.deletion_watermark,s.mode,s.paused FROM memory_facade_grants g JOIN memory_facade_bindings b ON b.id=g.binding_id JOIN memory_facade_accounts a ON a.id=b.account_id JOIN memory_facade_authorities v ON v.id=a.authority_id JOIN memory_item_store_state s ON s.binding_id=b.id WHERE g.id=$1 AND g.revoked_at IS NULL AND g.expires_at>clock_timestamp() AND security_authority_current(g.security_generation) AND b.revoked_at IS NULL AND a.revoked_at IS NULL AND v.revoked_at IS NULL AND s.fixture_only=$2 AND ((($2 OR $3) AND s.restore_ready) OR (NOT $2 AND NOT $3 AND NOT s.restore_ready AND s.mode='off' AND s.paused))")
-            .bind(grant).bind(self.context.fixture()).bind(self.context.enabled() && !self.context.fixture()).fetch_optional(&self.pool).await.map_err(|_| Failure::unavailable())?.ok_or_else(Failure::denied)?;
+            .bind(grant).bind(self.context.fixture()).bind(self.context.enabled() && !self.context.fixture()).fetch_optional(signin.connection().await?).await.map_err(|_| Failure::unavailable())?.ok_or_else(Failure::denied)?;
         let decode = || -> Result<(Scope, Fence), sqlx::Error> {
             Ok((
                 Scope {
@@ -358,6 +378,23 @@ impl Authority {
         let cap = scope.capabilities.first().ok_or_else(Failure::denied)?;
         self.store
             .access(scope, fence, cap, false)
+            .await
+            .map_err(failure)?
+            .commit()
+            .await
+            .map_err(failure)
+    }
+    /// `recheck` on the connection of the sign-in it completes.
+    async fn recheck_on(
+        &self,
+        signin: host::SignIn,
+        scope: &Scope,
+        fence: &Fence,
+    ) -> Result<(), Failure> {
+        let cap = scope.capabilities.first().ok_or_else(Failure::denied)?;
+        let tx = signin.begin().await.map_err(|e| failure(e.into()))?;
+        self.store
+            .access_in(tx, scope, fence, cap, false)
             .await
             .map_err(failure)?
             .commit()
@@ -799,15 +836,18 @@ async fn client_dispatch_inner(
     // header and their clients continue attaching the project leg first.
     if path == "/recall-events"
         && headers.contains_key(host::SCOPE_HEADER)
-        && headers
-            .get("x-memory-parallel-asked")
-            .is_some_and(|v| v == "1")
         && body["action"] == "begin"
         && body["expected_legs"] == 2
-        && body["automatic"] == false
     {
-        host::apply_session(&headers, scope.binding_id, &mut body)?;
-        body["action"] = json!("begin_parallel_asked");
+        let (header, action) = if body["automatic"] == false {
+            ("x-memory-parallel-asked", "begin_parallel_asked")
+        } else {
+            ("x-memory-parallel-automatic", "begin_parallel_automatic")
+        };
+        if headers.get(header).is_some_and(|v| v == "1") {
+            host::apply_session(&headers, scope.binding_id, &mut body)?;
+            body["action"] = json!(action);
+        }
     }
     if headers.contains_key(host::SCOPE_HEADER) && matches!(path, "/mcp" | "/mcp/read-only") {
         host::recall_session(&headers, scope.binding_id, &mut body)?;

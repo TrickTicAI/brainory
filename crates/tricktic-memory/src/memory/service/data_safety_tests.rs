@@ -702,6 +702,51 @@ async fn a_failed_backup_is_recorded_and_the_schedule_runs_by_itself() {
     assert_eq!(s.history().await.len(), 1);
 }
 
+/// EX-301: a deadlock while the worker fences an erase does not fail the job.
+#[tokio::test]
+async fn an_erase_survives_a_deadlock_while_it_is_fenced() {
+    if crate::db::test_support::skip_in_runtime_role_pass() {
+        return;
+    }
+    let s = site().await;
+    let id = remember(&s.o, "Erased memory", "Synthetic content", json!({})).await;
+    sqlx::raw_sql("CREATE SEQUENCE fences_written;
+        CREATE FUNCTION synthetic_deadlock() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+         IF nextval('fences_written')=1 THEN RAISE EXCEPTION 'synthetic' USING ERRCODE='40P01'; END IF;
+         RETURN NULL; END $$;
+        CREATE TRIGGER synthetic_deadlock AFTER INSERT ON memory_item_erasure_fences FOR EACH ROW EXECUTE FUNCTION synthetic_deadlock();")
+        .execute(&s.o.pool).await.unwrap();
+    let selector = json!({"kind": "item", "ids": [id]});
+    let (status, preview) = s
+        .call(
+            "POST",
+            "/api/memory/v1/data/previews",
+            json!({"operation": "erase", "selector": selector}),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let digest = preview["digest"].as_str().unwrap();
+    let (status, job) = s
+        .call(
+            "POST",
+            "/api/memory/v1/data/erasures",
+            json!({"preview_id": preview["id"], "expected_revision": 1, "digest": digest,
+                "confirmation": "ERASE"}),
+            Some("1"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+    s.work(&s.settings).await;
+    let state: (String, i32) = sqlx::query_as(
+        "SELECT state,cardinality(fence_jobs) FROM memory_data_jobs WHERE operation='erase'",
+    )
+    .fetch_one(&s.o.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, ("completed".into(), 1));
+}
+
 #[tokio::test]
 async fn export_and_erase_follow_a_reviewed_preview() {
     let s = site().await;

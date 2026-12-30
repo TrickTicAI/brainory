@@ -6,6 +6,35 @@ use crate::memory::{
 };
 use memory_protocol::memory::jobs::{Purpose, Reference};
 use std::time::Duration;
+use tokio::time::Instant;
+
+// Only for local Busy, before an effect has been reserved. Keep the first
+// 50 ms probe. On embedding, trade a full admission transaction for room
+// for a typical in-flight call to finish. Keep a short last probe instead
+// when the longer wait would cut into the time for an answer.
+pub(in crate::memory::providers) fn capacity_pause(
+    surface: Surface,
+    retry: usize,
+    deadline: Option<Instant>,
+) -> Option<Duration> {
+    let ms = match (surface, retry) {
+        (Surface::Embedding, 0) => 50,
+        (Surface::Embedding, 1) => 100,
+        (Surface::Embedding, 2) => {
+            if deadline.is_some_and(|end| end < Instant::now() + Duration::from_millis(350 + 1200))
+            {
+                50
+            } else {
+                350
+            }
+        }
+        (Surface::Rerank, 0) => 50,
+        (Surface::Rerank, 1) => 150,
+        (Surface::LearnedRerank, 0..=3) => 50,
+        _ => return None,
+    };
+    Some(Duration::from_millis(ms))
+}
 
 /// EX-228: how long storage errors may last before an in-flight call ends.
 pub(crate) const STORAGE_GRACE: Duration = Duration::from_secs(10);
@@ -36,6 +65,35 @@ impl Providers {
             }
             _ => Err(Error::Cancelled),
         }
+    }
+    /// Wait for a lookup call of this account to end, or until `until`.
+    pub(in crate::memory) async fn slot_freed(&self, tenant: Uuid, until: Instant) {
+        timing::measure(
+            timing::Detail::ProviderCapacity,
+            self.slots.freed(tenant, until),
+        )
+        .await;
+    }
+    /// Settle a lookup call that failed or was dropped, in case the call did
+    /// not do that itself. Unknown cost stays unknown. Only a row that this
+    /// ends frees a slot: a refused call has none, and an ended one has already
+    /// woken a waiting lookup.
+    pub(in crate::memory::providers) async fn settle_failed(
+        &self,
+        tenant: Uuid,
+        effect: Uuid,
+        failure: Option<Value>,
+    ) -> Result<()> {
+        let ended = sqlx::query("UPDATE memory_provider_usage SET state='failed',failure=coalesce(failure,$2),finished_at=clock_timestamp() WHERE id=$1 AND state IN ('reserved','dispatched')")
+            .bind(effect).bind(failure).execute(&self.pool).await?;
+        if ended.rows_affected() > 0 {
+            self.slot_released(tenant);
+        }
+        Ok(())
+    }
+    /// After the usage row of a lookup call is settled, in any way.
+    pub(in crate::memory::providers) fn slot_released(&self, tenant: Uuid) {
+        self.slots.release(tenant);
     }
     /// Resolve an exact assignment for a worker. Stale handles fail closed.
     pub async fn bind_model(
@@ -78,7 +136,11 @@ impl Providers {
     }
     /// The source port has already validated these receipt identities. These
     /// bindings add restrictions; they never replace the job's project authority.
-    pub(super) async fn usefulness_bindings(&self, p: &Permit<'_>) -> Result<Vec<Uuid>> {
+    pub(super) async fn usefulness_bindings(
+        &self,
+        db: impl sqlx::PgExecutor<'_>,
+        p: &Permit<'_>,
+    ) -> Result<Vec<Uuid>> {
         let ids = p
             .reference
             .sources
@@ -90,18 +152,30 @@ impl Providers {
             return Ok(vec![]);
         }
         Ok(sqlx::query_scalar("SELECT DISTINCT r.binding_id FROM memory_retrieval_receipts r JOIN memory_facade_bindings b ON b.id=r.binding_id WHERE r.id=ANY($1) AND b.account_id=$2 AND b.scope_type='global_user' AND r.actor_id=$3 ORDER BY r.binding_id")
-            .bind(ids).bind(p.reference.scope.tenant_id).bind(p.reference.scope.actor_id).fetch_all(&self.pool).await?)
+            .bind(ids).bind(p.reference.scope.tenant_id).bind(p.reference.scope.actor_id).fetch_all(db).await?)
     }
     pub(super) async fn current(&self, p: &Permit<'_>, worker: bool, cloud: bool) -> Result<()> {
+        self.current_in(&mut *self.pool.acquire().await?, p, worker, cloud)
+            .await
+    }
+    /// The same check on a connection the caller already has. A caller that
+    /// holds an admission lock must not wait for a second connection.
+    pub(super) async fn current_in(
+        &self,
+        db: &mut sqlx::PgConnection,
+        p: &Permit<'_>,
+        worker: bool,
+        cloud: bool,
+    ) -> Result<()> {
         if !self.enabled || !p.internal {
             return Err(Error::Denied);
         }
         if !worker && matches!(p.reference.purpose, Purpose::Recall | Purpose::Replay) {
-            return self.rerank_current(p.reference).await;
+            return self.rerank_current_in(db, p.reference).await;
         }
         let scope = &p.reference.scope;
         let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_facade_grants g JOIN memory_item_store_state s ON s.binding_id=g.binding_id JOIN memory_facade_bindings b ON b.id=s.binding_id JOIN memory_facade_accounts a ON a.id=b.account_id JOIN memory_facade_authorities v ON v.id=a.authority_id WHERE g.binding_id=$1 AND g.actor_id=$2 AND g.revision=$3 AND g.revoked_at IS NULL AND g.expires_at>clock_timestamp() AND security_authority_current(g.security_generation) AND s.fixture_only=$8 AND s.restore_ready AND s.policy_epochs=$4 AND s.permission_revision=$5 AND s.deletion_watermark=$6 AND b.account_id=$7 AND b.revoked_at IS NULL AND a.revoked_at IS NULL AND v.revoked_at IS NULL)")
-            .bind(scope.binding_id).bind(scope.actor_id).bind(scope.grant_revision).bind(&p.reference.fence.policy_epochs).bind(p.reference.fence.permission_revision).bind(p.reference.fence.deletion_watermark).bind(scope.tenant_id).bind(self.context.fixture()).fetch_one(&self.pool).await?;
+            .bind(scope.binding_id).bind(scope.actor_id).bind(scope.grant_revision).bind(&p.reference.fence.policy_epochs).bind(p.reference.fence.permission_revision).bind(p.reference.fence.deletion_watermark).bind(scope.tenant_id).bind(self.context.fixture()).fetch_one(&mut *db).await?;
         if !valid {
             return Err(Error::Cancelled);
         }
@@ -115,15 +189,15 @@ impl Providers {
             // Match the complete authenticated reference, not just caller IDs.
             // Context holds short-call locks; long calls re-admit before commit.
             let reference:Option<Value>=sqlx::query_scalar("SELECT j.reference FROM memory_jobs j JOIN memory_job_effects e ON e.job_id=j.id JOIN memory_job_egress g ON g.binding_id=j.binding_id WHERE e.effect_id=$1 AND j.binding_id=$2 AND j.actor_id=$3 AND j.state='running' AND j.lease_until>clock_timestamp() AND (e.state='dispatching' OR (e.state='acknowledged' AND EXISTS(SELECT 1 FROM memory_provider_usage u WHERE u.id=e.effect_id AND u.state='succeeded'))) AND g.model_allowed AND (NOT $4 OR g.cloud_allowed) AND g.revision=$5")
-                .bind(p.effect_id).bind(scope.binding_id).bind(scope.actor_id).bind(cloud).bind(p.reference.egress_revision).fetch_optional(&self.pool).await?.flatten();
+                .bind(p.effect_id).bind(scope.binding_id).bind(scope.actor_id).bind(cloud).bind(p.reference.egress_revision).fetch_optional(&mut *db).await?.flatten();
             if reference.as_ref() != Some(&serde_json::to_value(p.reference)?) {
                 return Err(Error::Cancelled);
             }
             // WorkerGeneration resolves cloud placement at dispatch, so the
             // secondary source's static Model::cloud value is insufficient.
-            for binding in self.usefulness_bindings(p).await? {
+            for binding in self.usefulness_bindings(&mut *db, p).await? {
                 let allowed: bool = sqlx::query_scalar("SELECT model_allowed AND (NOT $2 OR cloud_allowed) FROM memory_job_egress WHERE binding_id=$1")
-                    .bind(binding).bind(cloud).fetch_optional(&self.pool).await?.unwrap_or(false);
+                    .bind(binding).bind(cloud).fetch_optional(&mut *db).await?.unwrap_or(false);
                 if !allowed {
                     return Err(Error::Cancelled);
                 }
@@ -145,7 +219,7 @@ impl Providers {
         worker: bool,
         input: &Value,
     ) -> Result<Value> {
-        self.invoke_with(p, s, revision, draft, worker, input, None)
+        self.invoke_with(p, s, revision, draft, worker, input, None, None)
             .await
     }
     /// `key` is a candidate account key under test; otherwise admission opens
@@ -160,6 +234,7 @@ impl Providers {
         worker: bool,
         input: &Value,
         key: Option<&super::super::credentials::Material>,
+        dispatch_deadline: Option<Instant>,
     ) -> Result<Value> {
         let stages = match s {
             Surface::Embedding => Some((
@@ -225,22 +300,29 @@ impl Providers {
                 s,
                 Surface::Embedding | Surface::Rerank | Surface::LearnedRerank
             );
+        let lookup = !worker && super::budget::interactive(&p.reference.purpose);
         let mut retries = 0;
+        let mut pause_end: Option<Instant> = None;
         let admitted = loop {
             match self
                 .reserve(p, s, revision, draft, worker, input, key.is_some())
                 .await
             {
-                Err(Error::Busy) if wait_for_capacity && retries < 4 => {
-                    // Busy here is a local refusal before reservation/dispatch.
-                    // Wait at most 200 ms in total; the caller's stage deadline
-                    // also bounds this wait. Never retry quota or a sent call.
-                    retries += 1;
-                    timing::measure(
-                        timing::Detail::ProviderCapacity,
-                        tokio::time::sleep(Duration::from_millis(50)),
-                    )
-                    .await;
+                Err(Error::Busy) if wait_for_capacity => {
+                    // EX-298: ask again as soon as a call of this account
+                    // ends. Losing that slot to another lookup does not use up
+                    // the pause, so no lookup gives up earlier than before.
+                    let until = match pause_end {
+                        Some(until) if until > Instant::now() => until,
+                        _ => {
+                            let pause =
+                                capacity_pause(s, retries, dispatch_deadline).ok_or(Error::Busy)?;
+                            retries += 1;
+                            Instant::now() + pause
+                        }
+                    };
+                    pause_end = Some(until);
+                    self.slot_freed(p.reference.scope.tenant_id, until).await;
                     self.current(p, worker, false).await?;
                 }
                 result => break result?,
@@ -249,10 +331,15 @@ impl Providers {
         let mut guard = Some(admitted.guard);
         let long = generation && worker && p.reference.purpose == Purpose::Learning;
         let cloud = admitted.model.placement == Placement::Cloud;
-        self.current(p, worker, cloud).await?;
         if let Some(cached) = admitted.cached {
+            // Checked last by `reserve`. This transaction still holds the
+            // reservation lock, so it must not wait for another connection.
             guard.take().unwrap().commit().await?;
             return Ok(cached);
+        }
+        // A lookup's next step is the same check, right before it is sent.
+        if !lookup {
+            self.current(p, worker, cloud).await?;
         }
         let adapter = self
             .adapters
@@ -386,11 +473,26 @@ impl Providers {
         }
         let result = async {
                 let reply = result?;
+                let mut checked = false;
                 // Billing evidence survives a malformed or substituted result.
                 // Provider-controlled model strings are not diagnostic logs.
                 if !matches!(reply.cost,Cost::Observed{microusd}|Cost::Estimated{microusd} if microusd>i64::MAX as u64)
                 {
-                    sqlx::query("UPDATE memory_provider_usage SET cost=$2 WHERE id=$1 AND state='dispatched'").bind(p.effect_id).bind(serde_json::to_value(&reply.cost)?).execute(&self.pool).await?;
+                    let billing = sqlx::query("UPDATE memory_provider_usage SET cost=$2,billed_tokens=$3 WHERE id=$1 AND state='dispatched'")
+                        .bind(p.effect_id)
+                        .bind(serde_json::to_value(&reply.cost)?)
+                        .bind(reply.billed_tokens.as_ref().map(sqlx::types::Json))
+                        .execute(&self.pool);
+                    if lookup {
+                        // Both start after the reply; the evidence is written
+                        // whatever the check says (EX-298).
+                        let (billed, live) = tokio::join!(billing, self.current(p, worker, cloud));
+                        billed?;
+                        live?;
+                        checked = true;
+                    } else {
+                        billing.await?;
+                    }
                 }
                 // Repository vectors are returned to the derived library. Its operator-only
                 // registry retains an accounting receipt without duplicating vectors in Postgres.
@@ -406,7 +508,7 @@ impl Providers {
                 } else if adapters::validate_reply(s, &admitted.model, input, &reply.value).is_err() {
                     return Err(Error::Response);
                 }
-                self.current(p, worker, cloud).await?;
+                if !checked { self.current(p, worker, cloud).await?; }
                 if long { self.generation_current(p).await?; }
                 if long {
                     guard = Some(
@@ -438,7 +540,13 @@ impl Providers {
                 if updated.rows_affected() != 1 {
                     return Err(Error::Cancelled);
                 }
-                guard.take().unwrap().commit().await?;
+                let guard = guard.take().unwrap();
+                if lookup {
+                    // It holds share locks only; see `Access::release`.
+                    guard.rollback().await?;
+                } else {
+                    guard.commit().await?;
+                }
                 Ok(reply.value)
             }
             Err(e) => {
@@ -451,6 +559,9 @@ impl Providers {
                 Err(e)
             }
         };
+        if lookup {
+            self.slot_released(p.reference.scope.tenant_id);
+        }
         if worker && p.reference.purpose == Purpose::Learning {
             self.background_result(
                 p.reference.scope.tenant_id,

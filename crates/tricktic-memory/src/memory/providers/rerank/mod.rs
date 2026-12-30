@@ -21,8 +21,11 @@ pub mod evaluation;
 pub mod family;
 mod http;
 mod rank;
+mod scale;
 pub(in crate::memory) use rank::Budget;
 pub use rank::Outcome;
+pub(in crate::memory) use scale::{fits, QueryKind};
+pub use scale::{LITE_GLOBAL_CANDIDATES, LITE_OWNER_RULES};
 pub mod retrieval;
 pub(crate) mod source;
 #[cfg(test)]
@@ -37,6 +40,10 @@ pub const REGION: &str = "provider-global";
 pub const OPENROUTER_PROVIDER: &str = "openrouter-voyage-rerank";
 pub const OPENROUTER_MODEL: &str = "voyageai/rerank-3";
 pub const OPENROUTER_REVISION: &str = "rerank-3.openrouter-contract.v1";
+/// EX-310: the cheaper model of the same provider. OpenRouter also lists both
+/// as `mongodb/...`; the `voyageai/` names are the ones this release pins.
+pub const OPENROUTER_LITE_MODEL: &str = "voyageai/rerank-3-lite";
+pub const OPENROUTER_LITE_REVISION: &str = "rerank-3-lite.openrouter-contract.v1";
 pub const OPENROUTER_ENDPOINT: &str = "https://openrouter.ai/api/v1/rerank";
 /// Asked recall, evaluation, and owner-rule batches use the ordinary window.
 pub const DEFAULT_CANDIDATES: usize = 24;

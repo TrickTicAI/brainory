@@ -32,19 +32,27 @@ impl Context {
             .unwrap_or(&r.path);
         let generated_key = r.request_id.to_string();
         let key = r.idempotency_key.as_deref().unwrap_or(&generated_key);
+        let mut kept = None;
         let body = match (r.method.as_str(), path) {
             ("GET", "/context/workspaces") => self.workspaces(&r.scope, &r.fence).await?,
             ("POST", "/context-pack") => json!(
-                self.compose_for_transport(
+                self.compose_kept(
                     &r.scope,
                     &r.fence,
                     key,
-                    serde_json::from_value(r.body.clone())?
+                    serde_json::from_value(r.body.clone())?,
+                    &mut kept,
                 )
                 .await?
             ),
             ("POST", "/context/deliveries") => {
-                self.deliver(&r.scope, &r.fence, serde_json::from_value(r.body.clone())?)
+                let mut body = r.body.clone();
+                let emitted = body
+                    .as_object_mut()
+                    .and_then(|b| b.remove("emitted"))
+                    .map(serde_json::from_value)
+                    .transpose()?;
+                self.deliver_output(&r.scope, &r.fence, serde_json::from_value(body)?, emitted)
                     .await?
             }
             ("POST", "/context/task-ready-evidence") => {
@@ -71,10 +79,21 @@ impl Context {
             }
             _ => return Err(Error::Unavailable),
         };
-        self.finish_reply(r, body).await
+        kept::point("reply").await;
+        self.finish_kept(r, body, kept).await
     }
 
-    pub(super) async fn finish_reply(&self, r: Dispatch, mut body: Value) -> Result<DispatchReply> {
+    #[cfg(test)]
+    pub(super) async fn finish_reply(&self, r: Dispatch, body: Value) -> Result<DispatchReply> {
+        self.finish_kept(r, body, None).await
+    }
+
+    pub(super) async fn finish_kept(
+        &self,
+        r: Dispatch,
+        mut body: Value,
+        kept: Option<kept::Kept>,
+    ) -> Result<DispatchReply> {
         let path = r
             .path
             .strip_prefix("/api/memory/v1")
@@ -100,7 +119,13 @@ impl Context {
             .as_str()
             .or_else(|| body["evidence"]["pack_id"].as_str())
         {
-            let (_, copy) = sources::load_pack(&mut a, pack, false).await?;
+            let mut still = None;
+            if let Some(mut kept) = kept.filter(|k| k.recall.moved(&a)) {
+                if self.still(&mut a, &mut kept).await? {
+                    still = Some(a.snapshot);
+                }
+            }
+            let (_, copy) = sources::load_pack_at(&mut a, pack, false, still).await?;
             if r.method == "POST" && path == "/context-pack" {
                 let copy = copy.ok_or(Error::NotFound)?;
                 if let Some(pending) = copy.pending_standing {
@@ -118,6 +143,9 @@ impl Context {
                         .execute(&mut *a.tx).await?;
                 }
                 body = json!(copy.pack);
+                if copy.request.automatic {
+                    body["item_output"] = json!(true);
+                }
             }
         }
         a.commit().await?;

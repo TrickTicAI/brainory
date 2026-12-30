@@ -44,24 +44,25 @@ pub fn memory_quality_content_key(content: &str) -> String {
 /// Keep concrete names, paths, addresses and version/record identifiers exact.
 /// Similar embedding vectors alone must not conflate two hosts or resources.
 pub fn memory_duplicate_identifiers_match(left: &str, right: &str) -> bool {
-    fn identifiers(text: &str) -> BTreeSet<&str> {
-        text.split_whitespace()
-            .map(|word| {
-                word.trim_matches(|c: char| {
-                    matches!(
-                        c,
-                        '`' | '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '.'
-                    )
-                })
+    duplicate_identifiers(left) == duplicate_identifiers(right)
+}
+
+pub(in crate::memory) fn duplicate_identifiers(text: &str) -> BTreeSet<&str> {
+    text.split_whitespace()
+        .map(|word| {
+            word.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '`' | '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '.'
+                )
             })
-            .filter(|word| {
-                word.chars().any(|c| {
-                    c.is_ascii_digit() || matches!(c, '/' | '\\' | '_' | '-' | ':' | '@' | '.')
-                })
+        })
+        .filter(|word| {
+            word.chars().any(|c| {
+                c.is_ascii_digit() || matches!(c, '/' | '\\' | '_' | '-' | ':' | '@' | '.')
             })
-            .collect()
-    }
-    identifiers(left) == identifiers(right)
+        })
+        .collect()
 }
 
 #[cfg(test)]

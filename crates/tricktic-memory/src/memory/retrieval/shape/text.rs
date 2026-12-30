@@ -13,6 +13,33 @@ pub fn flat(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Remove only the generated copy of a correction preview. Match against
+/// the already filtered and clipped line, so no saved space can expose more
+/// content. Leave the 81-character cutoff alone if it cuts through a word.
+pub(in crate::memory::retrieval) fn compact_correction(
+    record: &crate::memory::domain::Record,
+    line: &str,
+) -> Option<String> {
+    if record.metadata["source"] != "owner_correction" {
+        return None;
+    }
+    let preview = record.title.strip_prefix("Owner correction · ")?;
+    if preview.is_empty()
+        || preview.chars().count() > 81
+        || !preview
+            .split(' ')
+            .eq(record.summary.split_whitespace().take(9))
+    {
+        return None;
+    }
+    let (lead, body) = line.split_once(&format!("{}: ", record.title))?;
+    if !matches!(lead, "- " | "- [project] " | "- [global] ") {
+        return None;
+    }
+    body.strip_prefix(preview)?.strip_prefix(' ')?;
+    Some(format!("{lead}Owner correction: {body}"))
+}
+
 /// Lower-case words only, to see whether one text already says another.
 fn plain(text: &str) -> String {
     text.split(|c: char| !c.is_alphanumeric())

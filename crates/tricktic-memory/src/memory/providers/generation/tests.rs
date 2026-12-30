@@ -109,3 +109,25 @@ fn quality_votes_take_owner_words_and_three_rejection_reasons() {
     )
     .is_err());
 }
+
+#[test]
+fn owner_correction_numbers_are_requested_and_legacy_responses_still_validate() {
+    let request = Request::new(Mode::Distill, json!({}));
+    let schema = schemas::schema(Mode::Distill);
+    let item = &schema["properties"]["owner_corrections"]["items"];
+    assert!(item["required"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("message")));
+    let mut response = json!({"facts":[],"owner_corrections":[{
+        "prefix":"Use teal labels.", "focus":"Use teal labels.", "subject":"labels",
+        "replaces":false, "lifetime":"enduring"
+    }]});
+    validate::output(&request, &response).unwrap();
+    response["owner_corrections"][0]["message"] = json!("1");
+    validate::output(&request, &response).unwrap();
+    for bad in [json!(1), json!("1234567"), Value::Null] {
+        response["owner_corrections"][0]["message"] = bad;
+        assert!(validate::output(&request, &response).is_err());
+    }
+}

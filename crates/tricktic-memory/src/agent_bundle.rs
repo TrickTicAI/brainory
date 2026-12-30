@@ -150,6 +150,10 @@ pub fn files() -> BTreeMap<&'static str, &'static str> {
             include_str!("../../../clients/agent/capture/transport.py"),
         ),
         (
+            "capture/output.py",
+            include_str!("../../../clients/agent/capture/output.py"),
+        ),
+        (
             "capture/profiles.py",
             include_str!("../../../clients/agent/capture/profiles.py"),
         ),

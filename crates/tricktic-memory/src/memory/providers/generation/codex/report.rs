@@ -203,6 +203,7 @@ pub(super) fn decode(
         // The CLI does not name the serving model. It was started for exactly
         // this model with owner configuration and model switching disabled.
         observed_model: m.model.clone(),
+        billed_tokens: None,
         observed_revision: REVISION.into(),
         // A subscription is not billed per call and the CLI reports no price.
         // Never claim subscription jobs are unlimited or observed free.

@@ -93,11 +93,23 @@ async fn erased_inflight_sources_late_results_and_old_index_restore_cannot_resur
             1,
         );
         tokio::pin!(erasing);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(25), &mut erasing)
-                .await
-                .is_err()
-        );
+        // Let the call end only once the erasure is in line for its lock. After
+        // a fixed wait the job could still commit first on a busy host.
+        let in_line = async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock')",
+            )
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            _ = &mut erasing => panic!("the erasure did not wait for the admitted call"),
+            () = in_line => {}
+        }
         f.fake.release.notify_one();
         erasing.await.unwrap();
     }
@@ -291,4 +303,53 @@ async fn workspace_policy_and_sensitive_sources_are_excluded_before_preview_or_e
     );
     assert_ne!(f.service.dispatch(request).await.status, 200);
     assert_eq!(f.fake.calls.load(Ordering::SeqCst), 1);
+}
+
+/// EX-301: a preview that takes the project's policy row before the account's
+/// ends in a deadlock with a limit change, which takes the account's first.
+#[tokio::test]
+async fn a_preview_and_a_limit_change_lock_the_policy_rows_in_one_order() {
+    async fn lock_waiters(pool: &PgPool, expected: i64) {
+        for _ in 0..12_000 {
+            let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'")
+                .fetch_one(pool).await.unwrap();
+            if waiting == expected {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{expected} sessions never waited for a lock");
+    }
+    const LOCK: &str = "SELECT 1 FROM memory_provider_policies WHERE scope_id=$1 FOR UPDATE";
+    let f = Fixture::new(1).await;
+    let revision = f.ready(256).await;
+    let mut hold = f.pool.begin().await.unwrap();
+    sqlx::query(LOCK)
+        .bind(f.scope.binding_id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let request = f.request(
+        "POST",
+        "/api/memory/v1/embeddings/reindex-preview",
+        0,
+        json!({"assignment_revision":revision,"selection":Selection::default()}),
+    );
+    let (preview, change, ()) = tokio::join!(
+        f.service.dispatch(request),
+        async {
+            lock_waiters(&f.pool, 1).await;
+            let mut tx = f.pool.begin().await.unwrap();
+            for scope in [f.scope.tenant_id, f.scope.binding_id] {
+                sqlx::query(LOCK).bind(scope).execute(&mut *tx).await?;
+            }
+            tx.commit().await
+        },
+        async {
+            lock_waiters(&f.pool, 2).await;
+            hold.commit().await.unwrap();
+        }
+    );
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    change.unwrap();
 }

@@ -5,7 +5,7 @@ impl Quality {
             .bind(a.scope.binding_id)
             .fetch_one(&mut *a.tx)
             .await?;
-        value["background"] = Self::background_status(a).await?;
+        value["background"] = Self::background_status(&mut a.tx, a.scope.binding_id).await?;
         let now = OffsetDateTime::now_utc();
         let mut days = Vec::new();
         for offset in 0..7 {
@@ -26,26 +26,45 @@ impl Quality {
         value["daily_grades"] = json!(days);
         Ok(value)
     }
-    pub(super) async fn background_status(a: &mut Access) -> Result<Value> {
+    pub(in crate::memory) async fn background_status(
+        tx: &mut AlarmTx,
+        binding: Uuid,
+    ) -> Result<Value> {
         Ok(sqlx::query_scalar(include_str!("background_status.sql"))
-            .bind(a.scope.binding_id)
-            .fetch_one(&mut *a.tx)
+            .bind(binding)
+            .fetch_one(&mut **tx)
             .await?)
     }
-    pub(super) async fn inputs(a: &mut Access, to: OffsetDateTime) -> Result<Value> {
+    /// The raw figures of one binding. PostgreSQL's cost estimate for this query
+    /// asks for machine code, which took longer to build than the time limit
+    /// allows, on every call. The setting ends with the transaction.
+    pub(super) async fn read_inputs(
+        tx: &mut AlarmTx,
+        binding: Uuid,
+        from: OffsetDateTime,
+        to: OffsetDateTime,
+    ) -> Result<Value> {
+        sqlx::query("SET LOCAL jit=off").execute(&mut **tx).await?;
+        Ok(sqlx::query_scalar(include_str!("inputs.sql"))
+            .bind(binding)
+            .bind(from)
+            .bind(to)
+            .fetch_one(&mut **tx)
+            .await?)
+    }
+    pub(super) async fn inputs(
+        tx: &mut AlarmTx,
+        binding: Uuid,
+        to: OffsetDateTime,
+    ) -> Result<Value> {
         let from = if to.time() == time::Time::MIDNIGHT {
             to - time::Duration::days(1)
         } else {
             to.date().with_time(time::Time::MIDNIGHT).assume_utc()
         };
-        let mut value: Value = sqlx::query_scalar(include_str!("inputs.sql"))
-            .bind(a.scope.binding_id)
-            .bind(from)
-            .bind(to)
-            .fetch_one(&mut *a.tx)
-            .await?;
-        value["lookup_reliability"] = Self::reliability(a, from, to).await?;
-        value["automatic_health"] = Self::automatic_health(a, to).await?;
+        let mut value = Self::read_inputs(tx, binding, from, to).await?;
+        value["lookup_reliability"] = Self::reliability(tx, binding, from, to).await?;
+        value["automatic_health"] = Self::automatic_health(tx, binding, to).await?;
         let checks = super::improvement::checks(&value);
         value["improvement"] = Value::Object(
             checks
@@ -74,7 +93,7 @@ impl Quality {
                 row["scores"]["improvement_checks"] = super::improvement::checks(&row["inputs"]);
             }
         }
-        let mut today = Self::inputs(&mut a, now).await?;
+        let mut today = Self::inputs(&mut a.tx, s.binding_id, now).await?;
         // Current queue state cannot reconstruct a historical backlog. Publish
         // only on today's partial scorecard, never retroactively in daily scores.
         today["judge_queue"] = Self::judge_queue(&mut a).await?;
@@ -121,7 +140,16 @@ impl Quality {
             a.commit().await?;
             return Ok(json!({"status":"before_registration"}));
         }
-        let inputs = Self::inputs(&mut a, to).await?;
+        a.commit().await?;
+        // Saves of this project wait for the row that access holds.
+        let mut read = self.retrieval.store.context().pool().begin().await?;
+        let inputs = Self::inputs(&mut read, s.binding_id, to).await?;
+        read.rollback().await?;
+        let mut a = self
+            .retrieval
+            .store
+            .access(s, f, "memory.manage_content", true)
+            .await?;
         let scores = scorecard::scores(&inputs);
         sqlx::query("INSERT INTO memory_scorecards(binding_id,day,definitions_version,source,inputs,scores) VALUES($1,$2,$3,'computed',$4,$5) ON CONFLICT DO NOTHING")
    .bind(s.binding_id).bind((to-time::Duration::days(1)).date()).bind(scorecard::DEFINITIONS_VERSION).bind(inputs).bind(scores).execute(&mut *a.tx).await?;

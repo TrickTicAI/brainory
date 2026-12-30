@@ -197,6 +197,7 @@ impl Adapter for RecordedReranker {
             value: json!({"scores":request.documents.iter().zip(scores)
                 .map(|(d,score)| json!({"id":d.id,"score":score})).collect::<Vec<_>>()}),
             observed_model: model.model.clone(),
+            billed_tokens: None,
             observed_revision: model.model_revision.clone(),
             cost: Cost::Observed { microusd: 0 },
         })

@@ -13,7 +13,7 @@ VERSION = 1
 SAFE_ERRORS = frozenset({"request_timeout", "provider_timeout", "provider_unavailable", "rate_limited", "internal",
     "unavailable", "feature_unconfigured", "snapshot_expired", "invalid_request", "capability_denied",
     "policy_denied", "policy_changed", "revision_conflict", "not_found", "memory_not_shown", "credential_expired",
-    "secret_prohibited", "write_unconfirmed"})
+    "secret_prohibited", "write_unconfirmed", "receipt_unsaved"})
 RETRYABLE_ERRORS = frozenset({"request_timeout", "provider_timeout", "provider_unavailable", "rate_limited", "internal", "unavailable",
     "write_unconfirmed"})
 # MCP tools that change memory. Each carries an idempotency key: the service
@@ -30,6 +30,7 @@ ERROR_MESSAGES = {
     "policy_changed": "Memory changed since this request was prepared. Read the current state before submitting again.",
     "revision_conflict": "Memory changed since this request was prepared. Read the current state before submitting again.",
     "write_unconfirmed": "Memory did not confirm this change within its time limit, even after asking again, so it may or may not be saved. Call the same tool again with identical arguments: a change the service already committed is returned as it was, never applied twice.",
+    "receipt_unsaved": "Memory answered, but this home could not save the receipt that marks need, so nothing is shown. Another process may hold the receipt store, the disk may be full or the memory state directory read-only. Try once more; `tricktic-mem status` counts briefings lost this way.",
 }
 
 def safe_error(reason):

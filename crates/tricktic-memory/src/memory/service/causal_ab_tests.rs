@@ -158,7 +158,7 @@ async fn automatic_near_empty_memory_arm_is_flagged_even_without_effort_data() {
     let session = Uuid::new_v4();
     sqlx::query("INSERT INTO memory_causal_ab_sessions(binding_id,actor_id,session_id,revision,enrolled,holdout,assigned_at) SELECT $1,$2,$3,revision,true,false,now()-interval '2 hours' FROM memory_causal_ab_settings WHERE binding_id=$1")
         .bind(o.scope.binding_id).bind(o.scope.actor_id).bind(session).execute(&o.pool).await.unwrap();
-    sqlx::query("INSERT INTO memory_retrieval_receipts(id,binding_id,actor_id,purpose,source_revision,selection,hook,session_id,created_at) SELECT gen_random_uuid(),$1,$2,'recall',1,'[]',true,$3,now()-interval '1 hour' FROM generate_series(1,20)")
+    sqlx::query("INSERT INTO memory_retrieval_receipts(id,binding_id,actor_id,purpose,source_revision,selection,hook,confirmed_at,emitted_positions,session_id,created_at) SELECT gen_random_uuid(),$1,$2,'recall',1,'[]',true,now(),'{}',$3,now()-interval '1 hour' FROM generate_series(1,20)")
         .bind(o.scope.binding_id).bind(o.scope.actor_id).bind(session).execute(&o.pool).await.unwrap();
     let end = time::OffsetDateTime::now_utc();
     let report = quality
@@ -169,7 +169,7 @@ async fn automatic_near_empty_memory_arm_is_flagged_even_without_effort_data() {
     assert_eq!(report["injection_health"]["lookups"], 20);
     assert_eq!(report["injection_health"]["injection_rate"], 0.0);
     assert_eq!(report["status"], "insufficient_data");
-    sqlx::query("UPDATE memory_retrieval_receipts SET selection='[{\"id\":\"fixture\"}]' WHERE binding_id=$1")
+    sqlx::query("UPDATE memory_retrieval_receipts SET emitted_positions=ARRAY[1],selection='[{\"id\":\"fixture\"}]' WHERE binding_id=$1")
         .bind(o.scope.binding_id).execute(&o.pool).await.unwrap();
     let report = quality
         .causal_ab_day(&o.scope, &o.fence, end)

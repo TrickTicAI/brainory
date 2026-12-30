@@ -134,6 +134,8 @@ def main():
         if not re.fullmatch(r"[1-9][0-9]?", "".join(command[1:2])):
             raise RuntimeError("--scratch-budget takes a whole percentage from 1 to 99")
         budget, command = int(command[1]), command[2:]
+        if os.environ.get("TRICKTIC_TEST_STORE") == "disk":
+            raise RuntimeError("--scratch-budget measures the store in memory; it says nothing about the disk")
     if command[:1] == ["--"]:
         command = command[1:]
     if not command:
@@ -168,6 +170,23 @@ def scratch_size(env):
     return store, f"{max(6, int(match.group(1)) + 2)}g"
 
 
+def data_directory(env, store):
+    """A bounded tmpfs, or for a measurement that is about the disk (EX-295) the image's
+    own volume on it, which goes away together with the container."""
+    place = env.get("TRICKTIC_TEST_STORE", "memory")
+    if place not in ("memory", "disk"):
+        raise RuntimeError("TRICKTIC_TEST_STORE takes memory or disk")
+    return [] if place == "disk" else ["--tmpfs", "/var/lib/postgresql:rw,size=" + store]
+
+
+def statement_counters(env):
+    """Opt-in for the speed measurement (EX-294): PostgreSQL's own counters per
+    statement. They need a start option, so a running container cannot add them."""
+    if env.get("TRICKTIC_TEST_STATEMENTS") != "1":
+        return []
+    return ["-c", "shared_preload_libraries=pg_stat_statements", "-c", "pg_stat_statements.max=10000"]
+
+
 def run_with_database(command, env, budget=None):
     name = "tricktic-mem-test-" + secrets.token_hex(8)
     store, memory = scratch_size(env)
@@ -181,14 +200,14 @@ def run_with_database(command, env, budget=None):
                "--label", "tricktic-memory.purpose=isolated-test",
                *labels,
                "--memory", memory, "--memory-swap", memory, "--cpus", "6" if budget is not None else "2",
-               "--publish", "127.0.0.1::5432", "--tmpfs", "/var/lib/postgresql:rw,size=" + store, "--env", "POSTGRES_PASSWORD",
+               "--publish", "127.0.0.1::5432", *data_directory(env, store), "--env", "POSTGRES_PASSWORD",
                # The data directory is a bounded tmpfs: keep only the WAL a
                # disposable database needs, so the suite has headroom in it.
                IMAGE, "postgres", "-c", "max_connections=256", "-c", "wal_level=minimal",
                "-c", "max_wal_senders=0", "-c", "max_wal_size=256MB", "-c", "min_wal_size=32MB",
                # The server names its own container: test cleanup drops scratch
                # databases only where this matches, which no live server does.
-               "-c", "tricktic.scratch_container=" + name], env=env)
+               "-c", "tricktic.scratch_container=" + name, *statement_counters(env)], env=env)
         created = True
         # If our owner dies, EOF removes only this invocation's scratch container.
         watchdog = subprocess.Popen([sys.executable, "-c",

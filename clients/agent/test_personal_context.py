@@ -6,7 +6,7 @@ import os
 import tempfile
 import unittest
 from unittest.mock import patch
-from automatic_context import boundary_query
+from automatic_context import boundary_query, settle_task
 from capture.transport import ClientError
 from context.render import entry_line, render_pack
 from host import memory
@@ -87,6 +87,7 @@ class PersonalContext(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {'TRICKTIC_MEMORY_HOST_STATE': root}), patch('automatic_context.git', return_value=''):
             p = {'cwd': root, 'session_id': 'synthetic', 'prompt': 'Work on board card EX-93: Useful context'}
             self.assertEqual(boundary_query(p, 'fixture', 'codex')[1], 'task_start')
+            settle_task(p, True)
             self.assertEqual(boundary_query(dict(p, prompt='Now add tests'), 'fixture', 'codex')[1], 'skip_task_unchanged')
             for source in ('compact', 'resume'):
                 self.assertEqual(boundary_query(dict(p, hook_event_name='SessionStart', source=source), 'fixture', 'codex')[1], 'skip_task_unchanged')

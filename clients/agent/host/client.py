@@ -11,6 +11,7 @@ import contextvars
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import time
 import urllib.request
@@ -277,7 +278,8 @@ class HostClient(Client):
         self.config_path = None if config is not None else config_path()
         self.config = config if config is not None else load_config(self.config_path)
         self.scope = scope_name(scope)
-        self.request_parallel_asked = self.parallel_asked_ready = False
+        # "asked" or "automatic": ask the service to admit both lookups at once.
+        self.request_parallel, self.parallel_ready = None, False
         self.profile_root = None
         self.global_profiles = []
         self.epochs = None
@@ -299,8 +301,8 @@ class HostClient(Client):
     def headers(self):
         headers = {"X-Memory-Contract": "ade.memory.facade.v1", "Authorization": "Bearer "+self.config["token"],
                    "Content-Type": "application/json", "X-Memory-Scope": self.scope}
-        if self.request_parallel_asked:
-            headers["X-Memory-Parallel-Asked"] = "1"
+        if self.request_parallel:
+            headers["X-Memory-Parallel-" + self.request_parallel.capitalize()] = "1"
         if getattr(self, "recall_session", None):
             agent, session = self.recall_session
             headers.update({"X-Memory-Session-Agent": agent, "X-Memory-Session-Id": session})
@@ -310,7 +312,7 @@ class HostClient(Client):
         try:
             reply = super().request(path, body, key)
             if path == "/recall-events" and body and body.get("action") == "begin":
-                self.parallel_asked_ready = reply.get("parallel_asked") is True
+                self.parallel_ready = reply.get(f"parallel_{self.request_parallel}") is True
             return reply
         except ClientError as exc:
             if exc.status == 501:
@@ -324,7 +326,36 @@ class HostClient(Client):
         return self._binding
 
 
-def legs(cwd=None, config=None):
-    """The scopes a session in `cwd` uses, project first, then global memory."""
-    project = detect_project(cwd)
+def private_dir(name):
+    """A directory of this client's own state, readable by its owner only."""
+    root = state_path() / name
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ClientError("unsafe_state")
+    return root
+
+
+def mark(path):
+    """An empty file whose name says everything. It needs no lock, and usually
+    still works when the disk is full."""
+    os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+
+
+def remove_old(paths, seconds):
+    """Remove files nobody has written to for this long. No running process
+    still needs one: the caller names a time far beyond a session's."""
+    since = time.time() - seconds
+    for path in paths:
+        try:
+            if path.lstat().st_mtime < since:
+                path.unlink()
+        except OSError:
+            pass  # Another session cleaned it up.
+
+
+def legs(cwd=None, config=None, project=_UNSET):
+    """The scopes a session in `cwd` uses, project first, then global memory.
+    A hook that already detected the project passes it."""
+    project = detect_project(cwd) if project is _UNSET else project
     return ([HostClient("project:"+project, config)] if project else []) + [HostClient(GLOBAL, config)]

@@ -2,6 +2,7 @@
 //! rules of one theme through recall.
 use super::data::{self, Filter, Rule};
 use super::*;
+use crate::memory::providers::rerank::{fits, Budget};
 use std::collections::HashMap;
 use tokio::time::Instant;
 
@@ -9,7 +10,7 @@ fn task_start(scope: &Scope, q: &Recall, hook: bool, purpose: Purpose) -> bool {
     hook && matches!(purpose, Purpose::Recall)
         && !q.standing_only
         && q.theme.is_none()
-        && scope.scope_type == "global_user"
+        && matches!(scope.scope_type.as_str(), "global_user" | "project")
         && automatic::trigger(q, hook) == Some("task_boundary")
 }
 
@@ -45,19 +46,108 @@ pub(in crate::memory::retrieval) struct Pending {
 /// The chosen rules, before the receipt id is known.
 struct Picked {
     items: Vec<(String, i64)>,
-    lines: Vec<String>,
+    // Display text and original byte cost, to preserve the hint choice.
+    lines: Vec<(String, usize)>,
     other: Vec<String>,
     report: Value,
 }
 
+fn display_line(record: &Record, line: String) -> (String, usize) {
+    let cost = line.len() + 1;
+    let text = super::super::shape::text::compact_correction(record, &line).unwrap_or(line);
+    (text, cost)
+}
+
+/// Split into the fewest calls that carry them, of equal size: 36 are 18 and
+/// 18, not 24 and 12. When even `MAX_RERANK_CALLS` equal ones do not fit, each
+/// call takes the next closest rules it can carry, and the last ones stay out.
+pub(super) fn even_batches<T>(rules: &[T], fits: impl Fn(&[T]) -> bool) -> Vec<&[T]> {
+    let fewest = rules.len().div_ceil(CHUNK).clamp(1, MAX_RERANK_CALLS);
+    let even = (fewest..=MAX_RERANK_CALLS)
+        .map(|calls| rules.chunks(rules.len().div_ceil(calls).max(1)))
+        .find(|batches| batches.clone().all(&fits));
+    if let Some(batches) = even {
+        return batches.collect();
+    }
+    let (mut batches, mut rest) = (vec![], rules);
+    while !rest.is_empty() && batches.len() < MAX_RERANK_CALLS {
+        // A rule too long even alone gets a call of its own and costs no other
+        // rule its score.
+        let size = (2..=rest.len().min(CHUNK))
+            .take_while(|n| fits(&rest[..*n]))
+            .last()
+            .unwrap_or(1);
+        let (batch, later) = rest.split_at(size);
+        batches.push(batch);
+        rest = later;
+    }
+    batches
+}
+
 impl Picked {
+    fn empty(report: Value) -> Self {
+        Self {
+            items: vec![],
+            lines: vec![],
+            other: vec![],
+            report,
+        }
+    }
+
+    async fn attach(
+        &mut self,
+        a: &mut Access,
+        q: &Recall,
+        receipt: memory_protocol::Uuid,
+        extra: &[Ranked],
+        allowance: usize,
+    ) -> Result<()> {
+        // Preserve the best theme matches. The direct candidates also
+        // cover corrections with no theme yet and all project rules.
+        let split = self.items.len().min(3);
+        self.items.splice(
+            split..split,
+            extra.iter().map(|s| (s.id.clone(), s.revision)),
+        );
+        let ids: Vec<_> = self.items.iter().map(|(id, _)| id.as_str()).collect();
+        let current = data::current(a, q, &ids).await?;
+        let reserved = header(Some(&receipt.to_string())).len();
+        let limit = if self.report["fallback"] == "lexical" {
+            FALLBACK_RULES
+        } else {
+            MAX_RULES
+        };
+        let ranked = self.items.drain(..).filter_map(|(id, revision)| {
+            current
+                .get(&id)
+                .filter(|r| r.revision == revision)
+                .map(|_| id)
+        });
+        let lines = fit(ranked, limit, allowance, reserved, |id| {
+            let r = &current[id];
+            Some(render_line(id, &r.title, &r.summary, &r.content))
+        });
+        (self.items, self.lines) = lines
+            .into_iter()
+            .map(|(id, line)| {
+                let record = &current[&id];
+                ((id, record.revision), display_line(record, line))
+            })
+            .unzip();
+        if !self.items.is_empty() && !data::add_to_receipt(a, receipt, &self.items, "theme").await?
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
     fn render(self, recall_id: Option<&str>, allowance: usize) -> Value {
         let mut brief = self.report;
         let mut text = String::new();
         if !self.lines.is_empty() {
             let mut lines = vec![header(recall_id)];
-            lines.extend(self.lines);
-            let used: usize = lines.iter().map(|l| l.len() + 1).sum();
+            let used = lines[0].len() + 1 + self.lines.iter().map(|(_, cost)| cost).sum::<usize>();
+            lines.extend(self.lines.into_iter().map(|(text, _)| text));
             if let Some(h) = hint(&self.other, allowance.saturating_sub(used)) {
                 lines.push(h);
             }
@@ -94,7 +184,7 @@ impl Picked {
 impl Retrieval {
     /// Start the rules step of one task-start lookup, alongside the lookup
     /// itself. `None` when the owner has not turned rules on, the session is
-    /// held out, or this is not a global task start.
+    /// held out, or this is not a task start.
     pub(in crate::memory::retrieval) async fn rules_start(
         &self,
         scope: &Scope,
@@ -107,6 +197,15 @@ impl Retrieval {
         if !task_start(scope, q, hook, purpose) {
             return None;
         }
+        // Project corrections are scoped task memory. Only the global leg
+        // uses the owner's theme setting and its additional provider work.
+        if scope.scope_type == "project" {
+            return Some(Pending {
+                outcome: Ok(Picked::empty(json!({"floor":FLOOR}))),
+                allowance: corrections::PROJECT_BYTES,
+                started: Instant::now(),
+            });
+        }
         let mut a = self.gate(scope, fence).await.ok()?;
         let setting = data::setting(&mut a).await.ok().flatten()?;
         // A holdout session receives no memory beyond its study's policy.
@@ -118,8 +217,7 @@ impl Retrieval {
             return None;
         }
         let started = Instant::now();
-        let outcome =
-            tokio::time::timeout_at(deadline, self.rules_at_start(scope, fence, q, &setting)).await;
+        let outcome = tokio::time::timeout_at(deadline, self.rules_at_start(scope, fence, q)).await;
         Some(Pending {
             outcome: outcome.unwrap_or(Err("timeout")),
             allowance: setting.max_bytes.min(MAX_BYTES),
@@ -129,34 +227,51 @@ impl Retrieval {
 
     /// Finish the rules step once the lookup's receipt exists: add the chosen
     /// rules to it, then render. Failures and empty results carry a state
-    /// and no text. Without reranker scores the closest rules are delivered
-    /// (`fallback`), never every rule of the themes.
+    /// and no text. A failed theme lookup can still use correction scores.
     pub(in crate::memory::retrieval) async fn rules_finish(
         &self,
         scope: &Scope,
         fence: &Fence,
+        q: &Recall,
         pending: Pending,
         reply: &Value,
+        corrections: &[Ranked],
     ) -> Value {
-        let mut brief = match pending.outcome {
-            Err(state) => json!({"state": state}),
-            Ok(picked) => {
-                let receipt = reply["recall_id"]
-                    .as_str()
-                    .and_then(|r| r.parse::<memory_protocol::Uuid>().ok());
-                let mut recall_id = None;
-                if let (Some(receipt), false) = (receipt, picked.lines.is_empty()) {
-                    if let Ok(mut a) = self.gate(scope, fence).await {
-                        if let Ok(true) = data::add_to_receipt(&mut a, receipt, &picked.items).await
-                        {
-                            if a.commit().await.is_ok() {
-                                recall_id = Some(receipt.to_string());
-                            }
-                        }
-                    }
-                }
-                picked.render(recall_id.as_deref(), pending.allowance)
+        let mut picked = match pending.outcome {
+            Ok(picked) => picked,
+            Err(state) if corrections.is_empty() => {
+                return json!({"version":VERSION, "state":state})
             }
+            Err(state) => Picked::empty(json!({"theme_failure":state,"floor":FLOOR})),
+        };
+        if corrections.first().is_some_and(|row| row.rerank.is_none()) {
+            picked.report["fallback"] = json!("lexical");
+            picked.report["floor"] = json!(corrections::LEXICAL_FLOOR);
+        }
+        let receipt = reply["recall_id"]
+            .as_str()
+            .and_then(|r| r.parse::<memory_protocol::Uuid>().ok());
+        let mut brief = if picked.items.is_empty() && corrections.is_empty() {
+            picked.render(None, pending.allowance)
+        } else if let Some(id) = receipt {
+            let attached = async {
+                let mut a = self.gate(scope, fence).await?;
+                if reply["committed_source_revision"] != a.snapshot {
+                    return Err(Error::Conflict);
+                }
+                picked
+                    .attach(&mut a, q, id, corrections, pending.allowance)
+                    .await?;
+                a.commit().await
+            }
+            .await;
+            if attached.is_ok() {
+                picked.render(Some(&id.to_string()), pending.allowance)
+            } else {
+                json!({"state":"denied"})
+            }
+        } else {
+            json!({"state":"no_receipt"})
         };
         brief["version"] = json!(VERSION);
         brief["elapsed_ms"] = json!(pending.started.elapsed().as_millis() as u64);
@@ -218,18 +333,19 @@ impl Retrieval {
             .ok_or("embedding_failed")
     }
 
-    /// Rank rules against the query, at most `MAX_RERANK_CALLS` calls: the
-    /// scoped reranker, else the provider's own (the engine's order).
+    /// Rank rules against the query, one call per batch: the scoped reranker,
+    /// else the provider's own (the engine's order).
     async fn rank_rules(
         &self,
         scope: &Scope,
         fence: &Fence,
         q: &Recall,
-        rules: &[Rule],
+        batches: &[&[Rule]],
+        budget: Budget,
     ) -> (Vec<(String, f64)>, Value) {
         let mut set = tokio::task::JoinSet::new();
         if let Some(p) = self.provider.clone() {
-            for chunk in rules.chunks(CHUNK).take(MAX_RERANK_CALLS) {
+            for chunk in batches {
                 let p = p.clone();
                 let (scope, fence, q) = (scope.clone(), fence.clone(), q.clone());
                 let refs: Vec<(String, i64)> =
@@ -252,16 +368,15 @@ impl Retrieval {
                                 &q,
                                 &refs,
                                 memory_protocol::memory::jobs::Purpose::Recall,
-                                crate::memory::providers::rerank::Budget::PRODUCTION,
+                                budget,
                             )
                             .await
                             .ok()
                             .filter(|o| o.report["applied"] != false)
                             .map(|o| {
-                                o.scores
-                                    .into_iter()
-                                    .map(|s| (s.id, s.score))
-                                    .collect::<Vec<_>>()
+                                let scores: Vec<_> =
+                                    o.scores.into_iter().map(|s| (s.id, s.score)).collect();
+                                (scores, o.report.get("score_mapping").cloned())
                             }),
                         None => tokio::time::timeout(
                             Duration::from_millis(STAGE_MS),
@@ -270,22 +385,31 @@ impl Retrieval {
                         .await
                         .ok()
                         .and_then(|r| r.ok())
-                        .map(|v| v.into_iter().map(|(id, s)| (id, f64::from(s))).collect()),
+                        .map(|v| {
+                            let scores = v.into_iter().map(|(id, s)| (id, f64::from(s)));
+                            (scores.collect(), None)
+                        }),
                     }
                 });
             }
         }
-        let (mut scores, mut calls, mut failed) = (vec![], 0, 0);
+        let (mut scores, mut calls, mut failed, mut mapping) = (vec![], 0, 0, None);
         while let Some(joined) = set.join_next().await {
             calls += 1;
             match joined {
-                Ok(Some(found)) => scores.extend(found),
+                Ok(Some((found, map))) => {
+                    scores.extend(found);
+                    mapping = mapping.or(map);
+                }
                 _ => failed += 1,
             }
         }
         // Only the rules sent may come back.
-        scores.retain(|(id, _)| rules.iter().any(|r| r.id == *id));
-        let report = json!({"calls":calls,"failed":failed,"scored":scores.len(),"max_calls":MAX_RERANK_CALLS});
+        scores.retain(|(id, _)| batches.iter().any(|b| b.iter().any(|r| r.id == *id)));
+        let mut report = json!({"calls":calls,"failed":failed,"scored":scores.len(),"max_calls":MAX_RERANK_CALLS});
+        if let Some(mapping) = mapping {
+            report["score_mapping"] = mapping;
+        }
         (scores, report)
     }
 
@@ -355,7 +479,6 @@ impl Retrieval {
         scope: &Scope,
         fence: &Fence,
         q: &Recall,
-        setting: &Setting,
     ) -> std::result::Result<Picked, Failed> {
         let (task, themes, _, key) = self.themes_for_task(scope, fence, q).await?;
         let chosen = task_themes(&task, &themes);
@@ -374,47 +497,59 @@ impl Retrieval {
         )
         .await
         .map_err(|_| "denied")?;
+        // EX-310: the cheaper ranking model reads fewer of the closest rules.
+        // The others stay loaded, so a failed ranking falls back as before.
+        let limit = match self.provider.as_ref().and_then(|p| p.scoped_reranker()) {
+            Some(reranker) => reranker.owner_rule_limit(&mut a).await,
+            None => None,
+        };
         a.commit().await.map_err(|_| "denied")?;
-        let cut = rules.len().saturating_sub(MAX_RANKED);
+        let loaded = rules.len();
         rules.truncate(MAX_RANKED);
-        let by_id: HashMap<String, Rule> =
-            rules.iter().map(|r| (r.id.clone(), r.clone())).collect();
-        let to_rank: Vec<(String, i64)> =
-            rules.iter().map(|r| (r.id.clone(), r.revision)).collect();
-        let (scores, rerank) = self.rank_rules(scope, fence, q, &rules).await;
+        let closest = &rules[..rules.len().min(limit.unwrap_or(MAX_RANKED))];
+        let revisions: HashMap<_, _> = rules.iter().map(|r| (r.id.as_str(), r.revision)).collect();
+        let batches = match limit {
+            Some(_) => even_batches(closest, |batch| {
+                fits(&q.query, batch.iter().map(|r| &r.record))
+            }),
+            None => closest.chunks(CHUNK).collect(),
+        };
+        let window: usize = batches.iter().map(|b| b.len()).sum();
+        let cut = loaded - window;
+        let (scores, rerank) = self
+            .rank_rules(scope, fence, q, &batches, Budget::OWNER_RULES)
+            .await;
         let close: Vec<(String, f64)> = ordered_scores(
             &rules
                 .iter()
                 .filter_map(|r| r.closeness.map(|c| (r.id.clone(), c)))
                 .collect::<Vec<_>>(),
         );
-        // EX-203: without the model's scores, the rules of the task's themes
-        // closest in meaning to the task still arrive, fewer and above a bar.
-        let fallback = !to_rank.is_empty() && scores.is_empty();
+        let fallback = !rules.is_empty() && scores.is_empty();
         let (scores, floor) = if fallback {
-            let mut found = close.clone();
+            let terms = corrections::anchors(&q.query);
+            let mut found = ordered_scores(
+                &rules
+                    .iter()
+                    .map(|r| (r.id.clone(), corrections::lexical(&terms, &r.record)))
+                    .collect::<Vec<_>>(),
+            );
             found.truncate(FALLBACK_RULES);
-            (found, FALLBACK_CLOSENESS)
+            (found, corrections::LEXICAL_FLOOR)
         } else {
             (scores, FLOOR)
         };
-        if fallback && scores.is_empty() {
-            return Err("rerank_failed");
-        }
-        // Room for the longer header, the one that names the receipt.
-        let reserved = header(Some(&memory_protocol::Uuid::nil().to_string())).len() + 1;
-        let allowance = setting.max_bytes.min(MAX_BYTES);
-        let lines = choose(&scores, floor, allowance, reserved, |id| {
-            by_id
-                .get(id)
-                .map(|r| render_line(id, &r.record.title, &r.record.summary, &r.record.content))
-        });
+        let items = ordered_scores(&scores)
+            .into_iter()
+            .filter(|(_, s)| s.is_finite() && *s >= floor)
+            .map(|(id, _)| {
+                let revision = revisions[id.as_str()];
+                (id, revision)
+            })
+            .collect();
         Ok(Picked {
-            items: lines
-                .iter()
-                .map(|(id, _)| (id.clone(), by_id[id].revision))
-                .collect(),
-            lines: lines.into_iter().map(|(_, l)| l).collect(),
+            items,
+            lines: vec![],
             other: themes
                 .iter()
                 .map(|(n, _)| n.clone())
@@ -422,13 +557,13 @@ impl Retrieval {
                 .collect(),
             report: json!({
                 "themes": chosen,
-                "candidates": {"ranked": to_rank.len(), "cut": cut},
+                "candidates": {"ranked": window, "cut": cut},
                 "rerank": rerank,
                 "floor": floor,
-                "fallback": fallback.then_some("closeness"),
+                "fallback": fallback.then_some("lexical"),
                 "diagnosis": {"theme_closeness":ranked_closeness,"ranked":ordered_scores(&scores),
                     "closeness":close,
-                    "unscored":to_rank.len().saturating_sub(scores.len()),"cut":cut},
+                    "unscored":window.saturating_sub(scores.len()),"cut":cut},
             }),
         })
     }
@@ -448,7 +583,7 @@ impl Retrieval {
         if hook || !matches!(purpose, Purpose::Recall) {
             return Err(Error::Invalid);
         }
-        let mut a = self.query_gate(scope, fence, &q, hook, purpose).await?;
+        let mut a = self.gate(scope, fence).await?;
         let (space, _, _, config) = self.config(&mut a).await?;
         let global = scope.scope_type == "global_user";
         let on = global && data::setting(&mut a).await?.is_some_and(|s| s.enabled);
@@ -509,11 +644,14 @@ impl Retrieval {
                 degraded = Some("embedding_failed");
             }
         }
-        let to_rank: Vec<(String, i64)> =
-            rules.iter().map(|r| (r.id.clone(), r.revision)).collect();
-        let (scores, rerank) = self.rank_rules(scope, fence, &q, &rules).await;
+        // An agent asked for this theme: its question is the ranked query, and
+        // every rule it may see is ranked, whichever model is selected.
+        let batches: Vec<_> = rules.chunks(CHUNK).take(MAX_RERANK_CALLS).collect();
+        let (scores, rerank) = self
+            .rank_rules(scope, fence, &q, &batches, Budget::PRODUCTION)
+            .await;
         let scored: HashMap<String, f64> = scores.into_iter().collect();
-        if !to_rank.is_empty() && scored.is_empty() {
+        if !rules.is_empty() && scored.is_empty() {
             degraded = Some("rerank_failed");
         }
         rules.sort_by(|x, y| {
@@ -527,8 +665,9 @@ impl Retrieval {
                 )
                 .then(x.id.cmp(&y.id))
         });
-        let a = self.query_gate(scope, fence, &q, hook, purpose).await?;
+        let a = self.gate(scope, fence).await?;
         let result = SelectionResult {
+            corrections: vec![],
             selected: rules
                 .iter()
                 .map(|r| {
@@ -551,6 +690,7 @@ impl Retrieval {
             automatic_gate: None,
             deliberate_evidence: None,
             jev: None,
+            searched: None,
             snapshot: Snapshot {
                 scope: scope.clone(),
                 query_digest: super::super::replay::query_digest(&q)?,
@@ -577,4 +717,41 @@ impl Retrieval {
         }
         Ok(reply)
     }
+}
+
+#[test]
+fn correction_preview_preserves_rule_fit_hint_and_receipt() {
+    let mut record = crate::memory::domain::tests::record();
+    record.metadata = json!({"source":"owner_correction"});
+    let words = "Never publish production messages without reviewing explicit owner approval.";
+    record.title = format!("Owner correction · {words}");
+    record.summary = words.into();
+    record.content = format!("{words}\n\nPrevious agent action: Shipped immediately.");
+    let line = render_line("m1", &record.title, words, &record.content);
+    let receipt = Some("receipt");
+    let reserved = header(receipt).len();
+    let allowance = reserved + line.len() + 1;
+    let ranked = ["m1", "m2"].map(String::from);
+    let rows = fit(ranked.into_iter(), MAX_RULES, allowance, reserved, |id| {
+        Some(if id == "m1" {
+            line.clone()
+        } else {
+            "- Other (m2)".into()
+        })
+    });
+    assert_eq!(rows.len(), 1);
+    let mut picked = Picked::empty(json!({}));
+    picked.items = vec![("m1".into(), 7)];
+    picked.lines = vec![display_line(&record, rows[0].1.clone())];
+    picked.other = vec!["A".into()];
+    // The saved bytes could admit the next rule or a hint. Neither changes.
+    assert!(hint(&picked.other, line.len() - picked.lines[0].0.len()).is_some());
+    let brief = picked.render(receipt, allowance);
+    let expected = format!(
+        "{}\n- Owner correction: {words} Previous agent action: Shipped immediately. (m1)",
+        header(receipt)
+    );
+    assert_eq!(brief["text"], expected);
+    assert_eq!(brief["bytes"], expected.len());
+    assert_eq!(brief["items"], json!([{"id":"m1","revision":7}]));
 }

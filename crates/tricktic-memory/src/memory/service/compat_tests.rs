@@ -810,6 +810,7 @@ mod learning {
             Ok(adapters::Reply {
                 value: json!({"output":output}),
                 observed_model: m.model.clone(),
+                billed_tokens: None,
                 observed_revision: m.model_revision.clone(),
                 cost: Cost::Observed { microusd: 1 },
             })

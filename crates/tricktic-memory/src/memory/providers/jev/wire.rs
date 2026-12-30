@@ -128,6 +128,11 @@ pub(crate) trait Transport: Send + Sync {
         key: &super::super::credentials::Material,
         deadline: tokio::time::Instant,
     ) -> Result<Vec<u8>>;
+    /// A test double says so itself; anything else counts as the real service.
+    #[cfg(test)]
+    fn reaches_network(&self) -> bool {
+        true
+    }
 }
 pub(super) struct Http;
 #[async_trait::async_trait]

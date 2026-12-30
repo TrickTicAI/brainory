@@ -15,6 +15,7 @@ pub const REGISTRATION: FamilyRegistration = FamilyRegistration {
     copies: &[
         "memory_retrieval_cache.selection",
         "memory_retrieval_vectors.embedding",
+        "memory_search_documents.document",
         "memory_retrieval_receipts.selection",
     ],
     evidence: "memory::retrieval::tests",
@@ -81,7 +82,7 @@ impl Retrieval {
             .store
             .access(scope, fence, "memory.erase", false)
             .await?;
-        let remaining:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_retrieval_vectors e JOIN memory_item_versions v ON v.tenant_id=e.tenant_id AND v.id=e.item_id JOIN memory_item_erasure_fences f ON f.tenant_id=v.tenant_id AND f.lineage_id=v.lineage_id WHERE v.binding_id=$1) OR EXISTS(SELECT 1 FROM memory_retrieval_cache WHERE binding_id=$1)").bind(scope.binding_id).fetch_one(&mut *a.tx).await?;
+        let remaining:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_retrieval_vectors e JOIN memory_item_versions v ON v.tenant_id=e.tenant_id AND v.id=e.item_id JOIN memory_item_erasure_fences f ON f.tenant_id=v.tenant_id AND f.lineage_id=v.lineage_id WHERE v.binding_id=$1) OR EXISTS(SELECT 1 FROM memory_search_documents d JOIN memory_item_versions v ON v.tenant_id=d.tenant_id AND v.id=d.item_id JOIN memory_item_erasure_fences f ON f.tenant_id=v.tenant_id AND f.lineage_id=v.lineage_id WHERE v.binding_id=$1) OR EXISTS(SELECT 1 FROM memory_retrieval_cache WHERE binding_id=$1)").bind(scope.binding_id).fetch_one(&mut *a.tx).await?;
         a.commit().await?;
         Ok(!remaining)
     }

@@ -85,9 +85,10 @@ class ContextClient:
         """The owned launch adapter acknowledges transport acceptance explicitly."""
         pack = self.compose(subject, key, repository, **choices)
         self.current()
-        if injector(pack) is not True:
+        accepted = injector(pack)
+        if accepted is not True and not (choices.get("automatic") and isinstance(accepted, list)):
             raise ClientError("injection_unacknowledged")
-        return pack, self.delivered(pack["pack_id"], sequence, surface)
+        return pack, self.delivered(pack["pack_id"], sequence, surface, emitted=None if accepted is True else accepted)
 
     def automatic_task(self, payload, query, query_source, session_id, emit, recall_policy=None):
         """Opt-in native hook path; uses the existing once-per-task classifier."""
@@ -128,7 +129,10 @@ class ContextClient:
             text = render_pack(pack, limit=size, max_tokens=tokens)
             if not text:
                 return False
-            emit(text)
+            final = emit(text)
+            if pack.get("item_output") is True and isinstance(final, str):
+                from capture.output import pack_appearances
+                return pack_appearances(pack, final)
             return True
         from host.instructions import context
         composition = dict(version='memory.recall-composition/v1', max_bytes=min(size, tokens),
@@ -141,13 +145,14 @@ class ContextClient:
                     session_id=session_id, automatic=True, recall_composition=composition)
         return True
 
-    def delivered(self, pack_id, sequence, surface="prompt"):
+    def delivered(self, pack_id, sequence, surface="prompt", emitted=None):
         entry=self.current()
         if sequence<0 or surface not in {"prompt","managed_launch","proactive"}:
             raise ClientError("invalid_request")
         body={"pack_id":pack_id,"source_id":entry["source_id"],"observation_id":entry["observation_id"],"sequence":sequence,"surface":surface}
         key=str(uuid.uuid5(uuid.UUID(entry["source_id"]),pack_id+":"+surface+":"+str(sequence)))
-        result=self.client.request("/context/deliveries",body,key)
+        claim = body if emitted is None else dict(body, emitted=emitted)
+        result=self.client.request("/context/deliveries",claim,key)
         if any(result.get(k)!=body[k] for k in body) or not result.get("injected"):
             raise ClientError("invalid_response")
         self.current()

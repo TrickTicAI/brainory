@@ -23,7 +23,7 @@ impl Feedback {
             .transpose()
             .map_err(|_| Error::Invalid)?;
         let actors = super::receipt_actors(&mut a).await?;
-        let receipt:Option<Uuid>=sqlx::query_scalar("SELECT id FROM memory_retrieval_receipts WHERE binding_id=$1 AND actor_id=ANY($2) AND purpose='recall' AND learning_allowed AND NOT invalidated AND NOT withheld AND selection @> $3 AND ($4::uuid IS NULL OR id=$4) ORDER BY created_at DESC,id DESC LIMIT 1")
+        let receipt:Option<Uuid>=sqlx::query_scalar("SELECT id FROM memory_retrieval_receipts WHERE binding_id=$1 AND actor_id=ANY($2) AND purpose='recall' AND learning_allowed AND NOT invalidated AND NOT withheld AND memory_output_items(memory_retrieval_receipts) @> $3 AND ($4::uuid IS NULL OR id=$4) ORDER BY created_at DESC,id DESC LIMIT 1")
    .bind(s.binding_id).bind(&actors).bind(json!([{"id":id,"revision":revision}])).bind(recall).fetch_optional(&mut *a.tx).await?;
         let receipt = match receipt {
             Some(receipt) => receipt,

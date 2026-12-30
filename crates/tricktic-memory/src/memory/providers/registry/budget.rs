@@ -121,21 +121,18 @@ impl Providers {
         // the worker's catch-up burst held lookups for up to 2.5 s, which left
         // the embedding no time (20 November 2026, live, first lookups).
         let interactive = interactive(&p.reference.purpose);
-        timing::measure(
-            Detail::ProviderSerialization,
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,24024))")
-                .bind(admission_lock(scope.tenant_id, interactive))
-                .execute(&mut *guard),
-        )
-        .await?;
+        // EX-298: every caller also takes the reservation lock below, only
+        // around the count and the reservation and after its share locks. No
+        // settings change takes that lock.
+        if !interactive {
+            serialize(&mut guard, admission_lock(scope.tenant_id, false)).await?;
+        }
         let mut policies = Vec::new();
         let mut snapshots = Vec::new();
-        let secondary = self.usefulness_bindings(p).await?;
+        let secondary = self.usefulness_bindings(&mut *guard, p).await?;
         let mut policy_ids = vec![scope.tenant_id, scope.binding_id];
         policy_ids.extend(secondary.iter().copied());
-        for id in &policy_ids {
-            let id = *id;
-            let (r,v):(i64,Value)=sqlx::query_as("SELECT revision,policy FROM memory_provider_policies WHERE tenant_id=$1 AND scope_id=$2 FOR SHARE").bind(scope.tenant_id).bind(id).fetch_optional(&mut *guard).await?.ok_or(Error::Denied)?;
+        for (id, r, v) in policy::shared(&mut guard, scope.tenant_id, &policy_ids).await? {
             let policy: Policy = serde_json::from_value(v.clone())?;
             snapshots.push((id, r, v));
             policy::validate(&policy)?;
@@ -156,9 +153,12 @@ impl Providers {
         }
         let model = *model;
         // Dynamic worker ports do not know placement until this assignment is
-        // resolved. Preserve the pre-reservation cloud egress gate.
-        self.current(p, worker, model.placement == Placement::Cloud)
-            .await?;
+        // resolved. Preserve the pre-reservation cloud egress gate. A lookup
+        // has no such port; its check under the reservation lock is the same.
+        if !interactive {
+            self.current_in(&mut guard, p, worker, model.placement == Placement::Cloud)
+                .await?;
+        }
         let mut producer =
             if !draft && p.reference.purpose == memory_protocol::memory::jobs::Purpose::Learning {
                 self.independent_assignment(&mut guard, scope.binding_id, s, &model)
@@ -197,8 +197,6 @@ impl Providers {
         {
             return Err(Error::Denied);
         }
-        self.current(p, worker, model.placement == Placement::Cloud)
-            .await?;
         if worker && p.reference.purpose == memory_protocol::memory::jobs::Purpose::Learning {
             producer = self
                 .independent_assignment(&mut guard, scope.binding_id, s, &model)
@@ -258,18 +256,26 @@ impl Providers {
             ),
             _ => None,
         };
-        let account_revision: i64 = sqlx::query_scalar("SELECT revision FROM memory_provider_account_credentials WHERE tenant_id=$1 AND provider=$2 AND NOT revoked")
-            .bind(scope.tenant_id).bind(adapter.credential(&model).unwrap_or(&model.provider)).fetch_optional(&mut *guard).await?.unwrap_or(0);
-        let secret: Uuid = sqlx::query_scalar(
-            "SELECT idempotency_secret FROM memory_item_store_state WHERE binding_id=$1",
+        let (secret, account_revision): (Uuid, i64) = sqlx::query_as(
+            "SELECT idempotency_secret,coalesce((SELECT revision FROM memory_provider_account_credentials WHERE tenant_id=$2 AND provider=$3 AND NOT revoked),0) FROM memory_item_store_state WHERE binding_id=$1",
         )
         .bind(scope.binding_id)
+        .bind(scope.tenant_id)
+        .bind(adapter.credential(&model).unwrap_or(&model.provider))
         .fetch_one(&mut *guard)
         .await?;
         let fingerprint = mac(
             secret,
             &json!({"surface":s,"revision":revision,"draft":draft,"reference":p.reference,"input":input}),
         )?;
+        // Lookups, background calls and the JEV selector share the hourly
+        // limits, so one lock covers every count together with its reservation.
+        serialize(&mut guard, admission_lock(scope.tenant_id, true)).await?;
+        // Until this transaction ends, nothing may wait for another connection:
+        // the pool can be full of callers that wait for this lock. Each way out
+        // checks the caller's authority last, for the model chosen above. The
+        // wait and the counts can outlast it, and a caller without authority
+        // must not use up a request of the hour.
         let old=sqlx::query("SELECT request_mac,state,response,assignment,observed_model,observed_revision,binding_id,actor_id,created_at>clock_timestamp()-interval '15 minutes' AS fresh FROM memory_provider_usage WHERE id=$1").bind(p.effect_id).fetch_optional(&mut *guard).await?;
         if let Some(row) = old {
             if row.try_get::<Uuid, _>("binding_id")? != scope.binding_id
@@ -306,6 +312,8 @@ impl Providers {
                 }
                 cached["model"] = super::super::generation::identity(&historical);
             }
+            self.current_in(&mut guard, p, worker, model.placement == Placement::Cloud)
+                .await?;
             return Ok(Admission {
                 guard,
                 model,
@@ -320,58 +328,47 @@ impl Providers {
         }
         // Retained item lineage attributes cross-binding calls even after the
         // queue retries with another job ID or the item is erased.
-        for (index, policy) in policies.iter().enumerate() {
-            // EX-187: a lookup counts only the lookups in flight against the
-            // limit. Background calls (a Writer or Judge call runs 4 to 6 s)
-            // still count every call and leave a lookup its slot below.
-            // One cutoff per statement, after the admission lock. A volatile clock
-            // forces a scan of all historical receipts for each policy scope.
-            let row=sqlx::query("SELECT coalesce(sum(requests_reserved) FILTER(WHERE created_at>=date_trunc('hour',statement_timestamp())),0)::bigint AS requests,count(*) FILTER(WHERE state IN ('reserved','dispatched') AND expires_at>statement_timestamp() AND (NOT $3 OR purpose IN ('recall','replay'))) AS inflight FROM memory_provider_usage WHERE tenant_id=$1 AND ($2::uuid IS NULL OR binding_id=$2 OR EXISTS(SELECT 1 FROM memory_item_versions v WHERE v.tenant_id=memory_provider_usage.tenant_id AND v.binding_id=$2 AND v.lineage_id=ANY(memory_provider_usage.lineages))) AND (created_at>=date_trunc('hour',statement_timestamp()) OR (state IN ('reserved','dispatched') AND expires_at>statement_timestamp()))")
-                .bind(scope.tenant_id).bind(if index==0{None}else{Some(policy_ids[index])}).bind(interactive).fetch_one(&mut *guard).await?;
-            let (jev_requests, jev_active) = super::super::jev::policy::counts(
-                &mut guard,
-                scope.tenant_id,
-                if index == 0 {
-                    None
+        let limits: Vec<_> = policies
+            .iter()
+            .zip(&policy_ids)
+            .map(|(policy, id)| {
+                // Leave one slot for interactive recall under both account and
+                // project limits. Never raise the configured ceiling; a one-slot
+                // installation must still be able to run background work.
+                let concurrency = if worker
+                    && p.reference.purpose == memory_protocol::memory::jobs::Purpose::Learning
+                    && policy.limits.concurrency > 1
+                {
+                    policy.limits.concurrency - 1
                 } else {
-                    Some(policy_ids[index])
-                },
-            )
-            .await?;
-            let hourly = row
-                .try_get::<i64, _>("requests")?
-                .saturating_add(jev_requests)
-                .saturating_add(attempts.into())
-                > policy.limits.requests_per_hour.into();
-            // Leave one slot for interactive recall under both account and
-            // project limits. Never raise the configured ceiling; a one-slot
-            // installation must still be able to run background work.
-            let capacity = if worker
-                && p.reference.purpose == memory_protocol::memory::jobs::Purpose::Learning
-                && policy.limits.concurrency > 1
-            {
-                policy.limits.concurrency - 1
+                    policy.limits.concurrency
+                };
+                (*id, policy.limits.requests_per_hour, concurrency)
+            })
+            .collect();
+        if let Some(refusal) = refusal(
+            &mut guard,
+            scope.tenant_id,
+            &limits,
+            attempts.into(),
+            interactive,
+        )
+        .await?
+        {
+            // Persist the refusal before returning. It is not a dispatched
+            // call, reserves no budget and must not poison effect retries.
+            let reason = if refusal == Error::Quota {
+                "hourly"
             } else {
-                policy.limits.concurrency
+                "concurrency"
             };
-            let concurrent = row
-                .try_get::<i64, _>("inflight")?
-                .saturating_add(jev_active)
-                >= capacity.into();
-            if hourly || concurrent {
-                // Persist the refusal before returning. It is not a dispatched
-                // call, reserves no budget and must not poison effect retries.
-                let reason = if hourly { "hourly" } else { "concurrency" };
-                sqlx::query("INSERT INTO memory_provider_limit_refusals(tenant_id,binding_id,day,surface,reason,refusals) VALUES($1,$2,(clock_timestamp() AT TIME ZONE 'UTC')::date,$3,$4,1) ON CONFLICT(tenant_id,binding_id,day,surface,reason) DO UPDATE SET refusals=memory_provider_limit_refusals.refusals+1")
-                    .bind(scope.tenant_id).bind(scope.binding_id).bind(s.key()).bind(reason)
-                    .execute(&mut *guard).await?;
-                guard.commit().await?;
-                return Err(if reason == "concurrency" {
-                    Error::Busy
-                } else {
-                    Error::Quota
-                });
-            }
+            sqlx::query("INSERT INTO memory_provider_limit_refusals(tenant_id,binding_id,day,surface,reason,refusals) VALUES($1,$2,(clock_timestamp() AT TIME ZONE 'UTC')::date,$3,$4,1) ON CONFLICT(tenant_id,binding_id,day,surface,reason) DO UPDATE SET refusals=memory_provider_limit_refusals.refusals+1")
+                .bind(scope.tenant_id).bind(scope.binding_id).bind(s.key()).bind(reason)
+                .execute(&mut *guard).await?;
+            self.current_in(&mut guard, p, worker, model.placement == Placement::Cloud)
+                .await?;
+            guard.commit().await?;
+            return Err(refusal);
         }
         // Elect a recovery probe only after all local capacity checks passed.
         // Otherwise a committed local refusal can strand a probe with no call.
@@ -434,24 +431,16 @@ impl Providers {
             .generation_retention(&model)
             .map(serde_json::to_value)
             .transpose()?;
-        let job: Option<Uuid> =
-            sqlx::query_scalar("SELECT job_id FROM memory_job_effects WHERE effect_id=$1")
-                .bind(p.effect_id)
-                .fetch_optional(&mut *guard)
-                .await?;
-        sqlx::query("INSERT INTO memory_provider_usage(id,tenant_id,binding_id,actor_id,surface,assignment_revision,assignment,state,purpose,requests_reserved,reserved_microusd,lineages,incarnations,request_mac,expires_at,generation_mode,job_id,external_retention) VALUES($1,$2,$3,$4,$5,$6,$7,'reserved',$8,$9,0,$10,$11,$12,clock_timestamp()+($13::bigint*interval '1 millisecond'),$14,$15,$16)")
-            .bind(p.effect_id).bind(scope.tenant_id).bind(scope.binding_id).bind(scope.actor_id).bind(s.key()).bind(revision).bind(serde_json::to_value(&model)?).bind(serde_json::to_value(&p.reference.purpose)?.as_str().ok_or(Error::Invalid)?).bind(i32::from(attempts)).bind(lineages).bind(incarnations).bind(fingerprint).bind(i64::from(timeout)+100).bind(mode.as_ref().and_then(Value::as_str)).bind(job).bind(retention.as_ref().and_then(Value::as_str)).execute(&mut *guard).await?;
-        sqlx::query("UPDATE memory_provider_usage SET routing=$2 WHERE id=$1")
-            .bind(p.effect_id)
-            .bind(&routing)
-            .execute(&mut *guard)
+        sqlx::query("INSERT INTO memory_provider_usage(id,tenant_id,binding_id,actor_id,surface,assignment_revision,assignment,state,purpose,requests_reserved,reserved_microusd,lineages,incarnations,request_mac,expires_at,generation_mode,job_id,external_retention,routing) VALUES($1,$2,$3,$4,$5,$6,$7,'reserved',$8,$9,0,$10,$11,$12,clock_timestamp()+($13::bigint*interval '1 millisecond'),$14,(SELECT job_id FROM memory_job_effects WHERE effect_id=$1),$15,$16)")
+            .bind(p.effect_id).bind(scope.tenant_id).bind(scope.binding_id).bind(scope.actor_id).bind(s.key()).bind(revision).bind(serde_json::to_value(&model)?).bind(serde_json::to_value(&p.reference.purpose)?.as_str().ok_or(Error::Invalid)?).bind(i32::from(attempts)).bind(lineages).bind(incarnations).bind(fingerprint).bind(i64::from(timeout)+100).bind(mode.as_ref().and_then(Value::as_str)).bind(retention.as_ref().and_then(Value::as_str)).bind(&routing).execute(&mut *guard).await?;
+        self.current_in(&mut guard, p, worker, model.placement == Placement::Cloud)
             .await?;
         guard.commit().await?;
         // Durable intent precedes external effects. Recheck all mutable provider
         // configuration with shared locks for the bounded dispatch interval.
         let mut guard = timing::measure(Detail::Pool, self.pool.begin()).await?;
-        for (id, policy) in policy_ids.into_iter().zip(&policies) {
-            let now:Value=sqlx::query_scalar("SELECT policy FROM memory_provider_policies WHERE tenant_id=$1 AND scope_id=$2 FOR SHARE").bind(scope.tenant_id).bind(id).fetch_one(&mut *guard).await?;
+        let now = policy::shared(&mut guard, scope.tenant_id, &policy_ids).await?;
+        for ((_, _, now), policy) in now.into_iter().zip(&policies) {
             if now != serde_json::to_value(policy)? {
                 return Err(Error::Conflict);
             }
@@ -497,6 +486,74 @@ impl Providers {
         })
     }
 }
+/// Whether `requests` more fit every limit, for the callers of the registry and
+/// for the JEV selector alike: scope, requests per hour and calls at once, with
+/// the account first. Call it under the reservation lock with limits whose
+/// policies are locked. A project's calls are among its account's calls: while
+/// the account's count fits a project limit, the project's does too, and its
+/// search through item lineages is not needed (EX-298).
+pub(in crate::memory::providers) async fn refusal(
+    tx: &mut Transaction<'static, Postgres>,
+    tenant: Uuid,
+    limits: &[(Uuid, u32, u16)],
+    requests: i64,
+    interactive: bool,
+) -> Result<Option<Error>> {
+    let account = usage(tx, tenant, None, interactive).await?;
+    for &(scope, hourly, concurrency) in limits {
+        let over = |(used, inflight): (i64, i64)| {
+            if used.saturating_add(requests) > hourly.into() {
+                Some(Error::Quota)
+            } else if inflight >= concurrency.into() {
+                Some(Error::Busy)
+            } else {
+                None
+            }
+        };
+        let mut refused = over(account);
+        if refused.is_some() && scope != tenant {
+            refused = over(usage(tx, tenant, Some(scope), interactive).await?);
+        }
+        if refused.is_some() {
+            return Ok(refused);
+        }
+    }
+    Ok(None)
+}
+/// Requests reserved this hour and calls in flight, for the account or for one
+/// of its projects. Retained item lineage attributes cross-binding calls.
+/// EX-187: a lookup counts only the lookups in flight against the limit.
+/// Background calls (a Writer or Judge call runs 4 to 6 s) still count every
+/// call and leave a lookup its slot. One cutoff per statement, after the
+/// admission lock: a volatile clock forces a scan of all historical receipts.
+async fn usage(
+    tx: &mut Transaction<'static, Postgres>,
+    tenant: Uuid,
+    project: Option<Uuid>,
+    interactive: bool,
+) -> Result<(i64, i64)> {
+    let (requests, inflight): (i64, i64) = sqlx::query_as("SELECT coalesce(sum(requests_reserved) FILTER(WHERE created_at>=date_trunc('hour',statement_timestamp())),0)::bigint,count(*) FILTER(WHERE state IN ('reserved','dispatched') AND expires_at>statement_timestamp() AND (NOT $3 OR purpose IN ('recall','replay'))) FROM memory_provider_usage WHERE tenant_id=$1 AND ($2::uuid IS NULL OR binding_id=$2 OR EXISTS(SELECT 1 FROM memory_item_versions v WHERE v.tenant_id=memory_provider_usage.tenant_id AND v.binding_id=$2 AND v.lineage_id=ANY(memory_provider_usage.lineages))) AND (created_at>=date_trunc('hour',statement_timestamp()) OR (state IN ('reserved','dispatched') AND expires_at>statement_timestamp()))")
+        .bind(tenant).bind(project).bind(interactive).fetch_one(&mut **tx).await?;
+    let (jev_requests, jev_active) = super::super::jev::policy::counts(tx, tenant, project).await?;
+    Ok((
+        requests.saturating_add(jev_requests),
+        inflight.saturating_add(jev_active),
+    ))
+}
+/// Takes one lock text of `admission_lock` until the transaction ends.
+pub(in crate::memory::providers) async fn serialize(
+    tx: &mut Transaction<'static, Postgres>,
+    lock: String,
+) -> Result<()> {
+    timing::measure(
+        Detail::ProviderSerialization,
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,24024))")
+            .bind(lock)
+            .execute(&mut **tx),
+    )
+    .await?;
+    Ok(())
+}
 /// EX-187: lookups (recall and replay) are admitted apart from background,
 /// setup and management calls; see `reserve`.
 pub(in crate::memory) fn interactive(purpose: &memory_protocol::memory::jobs::Purpose) -> bool {
@@ -506,11 +563,13 @@ pub(in crate::memory) fn interactive(purpose: &memory_protocol::memory::jobs::Pu
             | memory_protocol::memory::jobs::Purpose::Replay
     )
 }
-/// The advisory-lock text of one tenant's admissions of a kind. Background
-/// keeps the original key, so settings changes that take it still serialize
-/// with background admission; lookups read policies with share locks.
-pub(in crate::memory) fn admission_lock(tenant: Uuid, interactive: bool) -> String {
-    if interactive {
+/// The advisory-lock texts of one tenant's admissions. Background keeps the
+/// original key for its whole admission, so settings changes that take it still
+/// serialize with it; lookups read policies with share locks. `reservation` is
+/// the short lock around counting and reserving that every caller takes last
+/// (EX-298). Its text is the lookup lock of earlier releases.
+pub(in crate::memory) fn admission_lock(tenant: Uuid, reservation: bool) -> String {
+    if reservation {
         format!("{tenant}:lookups")
     } else {
         tenant.to_string()
@@ -531,6 +590,8 @@ mod chooser_tests {
         assert_eq!(timeout(3500, Surface::Distill, Purpose::Recall), 3500);
         assert_eq!(timeout(20000, Surface::Embedding, Purpose::Recall), 16000);
         assert_eq!(timeout(20000, Surface::Distill, Purpose::Setup), 4000);
+        assert_eq!(timeout(20000, Surface::Embedding, Purpose::Setup), 4000);
+        assert_eq!(timeout(200, Surface::Embedding, Purpose::Setup), 200);
         assert_eq!(
             interactive_timeout_ms(
                 20000,

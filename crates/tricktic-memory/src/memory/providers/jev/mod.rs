@@ -40,6 +40,10 @@ impl Selector {
             transport,
         }
     }
+    #[cfg(test)]
+    pub(crate) fn reaches_network(&self) -> bool {
+        self.transport.reaches_network()
+    }
     pub(in crate::memory) async fn settings(a: &mut Access) -> Result<Settings> {
         let row: Option<(i64, serde_json::Value)> = sqlx::query_as(
             "SELECT revision,configuration FROM memory_jev_config WHERE binding_id=$1 FOR SHARE",

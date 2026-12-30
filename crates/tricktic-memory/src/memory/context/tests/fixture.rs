@@ -14,7 +14,9 @@ pub(super) struct Fixture {
     pub grant: Uuid,
 }
 pub(super) async fn fixture() -> Fixture {
-    let pool = crate::db::test_support::test_pool().await.unwrap();
+    fixture_with_pool(crate::db::test_support::test_pool().await.unwrap()).await
+}
+pub(super) async fn fixture_with_pool(pool: sqlx::PgPool) -> Fixture {
     let user: Uuid = sqlx::query_scalar(
         "INSERT INTO users(display_name) VALUES('synthetic item store') RETURNING id",
     )

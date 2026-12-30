@@ -11,7 +11,8 @@ use super::{Error, Result};
 use crate::memory::{
     recovery::local_families::{LocalFamilies, State},
     store::items::{
-        family::Selector as ItemSelector, Access, AuthoritySelection, Confirmation, ItemStore,
+        family::Selector as ItemSelector, once_more_after_deadlock, Access, AuthoritySelection,
+        Confirmation, ItemStore,
     },
 };
 use memory_protocol::{
@@ -655,6 +656,16 @@ impl Data {
             return Ok(false);
         }
         let selector = ItemSelector::Lineages { lineage_ids: open };
+        once_more_after_deadlock(|| self.fence_open(scope, fence, job, selector.clone())).await?;
+        Ok(true)
+    }
+    async fn fence_open(
+        &self,
+        scope: &Scope,
+        fence: &Fence,
+        job: Uuid,
+        selector: ItemSelector,
+    ) -> crate::memory::store::items::Result<()> {
         let mut a = self
             .store
             .access(scope, fence, "memory.erase", true)
@@ -683,7 +694,7 @@ impl Data {
             .execute(&mut *a.tx)
             .await?;
         a.commit().await?;
-        Ok(true)
+        Ok(())
     }
 
     /// Erases and verifies every family for every fence this job made.

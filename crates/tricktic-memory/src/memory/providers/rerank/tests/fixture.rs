@@ -75,6 +75,15 @@ pub(super) fn local_model(learned: bool) -> Model {
         space: None,
     }
 }
+/// The cheaper OpenRouter model, served by the fake adapter: it sends no HTTP.
+pub(super) fn local_lite() -> Model {
+    Model {
+        provider: OPENROUTER_PROVIDER.into(),
+        model: OPENROUTER_LITE_MODEL.into(),
+        model_revision: OPENROUTER_LITE_REVISION.into(),
+        ..local_model(false)
+    }
+}
 pub(super) struct Fake {
     pub calls: AtomicUsize,
     pub learned: AtomicUsize,
@@ -87,6 +96,8 @@ pub(super) struct Fake {
     pub completed: AtomicUsize,
     /// The query and candidate count actually received by the fake adapter.
     pub requests: std::sync::Mutex<Vec<(String, usize)>>,
+    /// Scores by document ID. When set, every other document gets 0.1.
+    pub scores: std::sync::Mutex<BTreeMap<String, f64>>,
 }
 struct PendingCall<'a>(&'a AtomicUsize);
 impl Drop for PendingCall<'_> {
@@ -106,28 +117,26 @@ impl Fake {
             cancelled: AtomicUsize::new(0),
             completed: AtomicUsize::new(0),
             requests: std::sync::Mutex::new(vec![]),
+            scores: Default::default(),
         })
     }
 }
 #[async_trait::async_trait]
 impl Adapter for Fake {
     fn catalog(&self) -> Vec<adapters::CatalogEntry> {
-        [false, true]
+        [local_model(false), local_model(true), local_lite()]
             .into_iter()
-            .map(|learned| {
-                let m = local_model(learned);
-                adapters::CatalogEntry {
-                    model: m.model,
-                    revision: m.model_revision,
-                    catalog_revision: m.catalog_revision,
-                    capability: Capability::Rerank,
-                    allowed_parameters: vec![],
-                    endpoints: vec![adapters::Endpoint {
-                        url: m.endpoint,
-                        region: m.region,
-                        placement: m.placement,
-                    }],
-                }
+            .map(|m| adapters::CatalogEntry {
+                model: m.model,
+                revision: m.model_revision,
+                catalog_revision: m.catalog_revision,
+                capability: Capability::Rerank,
+                allowed_parameters: vec![],
+                endpoints: vec![adapters::Endpoint {
+                    url: m.endpoint,
+                    region: m.region,
+                    placement: m.placement,
+                }],
             })
             .collect()
     }
@@ -181,11 +190,15 @@ impl Adapter for Fake {
             .lock()
             .unwrap()
             .push((r.query.clone(), r.documents.len()));
+        let given = self.scores.lock().unwrap().clone();
         let scores: Vec<Value> = r
             .documents
             .iter()
             .enumerate()
             .map(|(i, d)| {
+                if !given.is_empty() {
+                    return json!({"id":d.id,"score":given.get(&d.id).unwrap_or(&0.1)});
+                }
                 json!({"id":d.id,"score":if behavior==9 {
                 // EX-177: every scored row is below the 0.75 threshold,
                 // and the reranker reverses part of the baseline order.
@@ -204,6 +217,7 @@ impl Adapter for Fake {
         Ok(adapters::Reply {
             value: json!({"scores":scores}),
             observed_model: m.model.clone(),
+            billed_tokens: None,
             observed_revision: m.model_revision.clone(),
             cost: Cost::Observed { microusd: 0 },
         })
@@ -258,6 +272,7 @@ impl Fixture {
         let fake = Fake::new();
         let mut adapters: BTreeMap<String, Arc<dyn Adapter>> = BTreeMap::new();
         adapters.insert("tei-rerank".into(), fake.clone());
+        adapters.insert(OPENROUTER_PROVIDER.into(), fake.clone());
         let providers = Providers::new(
             pool.clone(),
             AuthoritySelection::OwnedFixture,
