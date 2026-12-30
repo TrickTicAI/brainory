@@ -9,7 +9,7 @@ scripts/ops/public/license-policy.json.
 Rows marked "build only" are tools used to build the settings site; they
 are not part of the built site or the release package.
 
-## Rust crates (314)
+## Rust crates (319)
 
 | Package | Version | License | Use |
 | --- | --- | --- | --- |
@@ -37,11 +37,13 @@ are not part of the built site or the release package.
 | cc | 1.2.63 | MIT OR Apache-2.0 | build or runtime |
 | cfg-if | 1.0.4 | MIT OR Apache-2.0 | build or runtime |
 | cfg_aliases | 0.2.1 | MIT | build or runtime |
+| chacha20 | 0.10.2 | MIT OR Apache-2.0 | build or runtime |
 | chacha20 | 0.9.1 | Apache-2.0 OR MIT | build or runtime |
 | chacha20poly1305 | 0.10.1 | Apache-2.0 OR MIT | build or runtime |
 | cipher | 0.4.4 | MIT OR Apache-2.0 | build or runtime |
 | const-oid | 0.9.6 | Apache-2.0 OR MIT | build or runtime |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 | build or runtime |
+| cpufeatures | 0.3.2 | MIT OR Apache-2.0 | build or runtime |
 | crc | 3.4.0 | MIT OR Apache-2.0 | build or runtime |
 | crc-catalog | 2.5.0 | MIT OR Apache-2.0 | build or runtime |
 | crc32fast | 1.5.2 | MIT OR Apache-2.0 | build or runtime |
@@ -153,17 +155,20 @@ are not part of the built site or the release package.
 | prettyplease | 0.2.37 | MIT OR Apache-2.0 | build or runtime |
 | proc-macro2 | 1.0.106 | MIT OR Apache-2.0 | build or runtime |
 | quinn | 0.11.9 | MIT OR Apache-2.0 | build or runtime |
-| quinn-proto | 0.11.14 | MIT OR Apache-2.0 | build or runtime |
+| quinn-proto | 0.11.19 | MIT OR Apache-2.0 | build or runtime |
 | quinn-udp | 0.5.14 | MIT OR Apache-2.0 | build or runtime |
 | quote | 1.0.45 | MIT OR Apache-2.0 | build or runtime |
 | r-efi | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | build or runtime |
 | r-efi | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | build or runtime |
+| rand | 0.10.5 | MIT OR Apache-2.0 | build or runtime |
 | rand | 0.8.6 | MIT OR Apache-2.0 | build or runtime |
 | rand | 0.9.4 | MIT OR Apache-2.0 | build or runtime |
 | rand_chacha | 0.3.1 | MIT OR Apache-2.0 | build or runtime |
 | rand_chacha | 0.9.0 | MIT OR Apache-2.0 | build or runtime |
+| rand_core | 0.10.1 | MIT OR Apache-2.0 | build or runtime |
 | rand_core | 0.6.4 | MIT OR Apache-2.0 | build or runtime |
 | rand_core | 0.9.5 | MIT OR Apache-2.0 | build or runtime |
+| rand_pcg | 0.10.3 | MIT OR Apache-2.0 | build or runtime |
 | redox_syscall | 0.5.18 | MIT | build or runtime |
 | redox_syscall | 0.8.0 | MIT | build or runtime |
 | regex | 1.13.1 | MIT OR Apache-2.0 | build or runtime |
@@ -175,7 +180,7 @@ are not part of the built site or the release package.
 | rsa | 0.9.10 | MIT OR Apache-2.0 | build or runtime |
 | rustc-hash | 2.1.2 | Apache-2.0 OR MIT | build or runtime |
 | rustix | 1.1.5 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | build or runtime |
-| rustls | 0.23.45 | Apache-2.0 OR ISC OR MIT | build or runtime |
+| rustls | 0.23.47 | Apache-2.0 OR ISC OR MIT | build or runtime |
 | rustls-pki-types | 1.14.1 | MIT OR Apache-2.0 | build or runtime |
 | rustls-webpki | 0.103.15 | ISC | build or runtime |
 | rustversion | 1.0.22 | MIT OR Apache-2.0 | build or runtime |
@@ -328,7 +333,7 @@ are not part of the built site or the release package.
 | zlib-rs | 0.6.8 | Zlib | build or runtime |
 | zmij | 1.0.21 | MIT | build or runtime |
 
-## Settings site packages (145)
+## Settings site packages (152)
 
 | Package | Version | License | Use |
 | --- | --- | --- | --- |
@@ -344,45 +349,51 @@ are not part of the built site or the release package.
 | @csstools/css-parser-algorithms | 4.0.2 | MIT | build only |
 | @csstools/css-syntax-patches-for-csstree | 1.1.15 | MIT-0 | build only |
 | @csstools/css-tokenizer | 4.0.2 | MIT | build only |
+| @emnapi/core | 2.0.0-beta.2 | MIT | build only |
+| @emnapi/runtime | 2.0.0-beta.2 | MIT | build only |
+| @emnapi/wasi-threads | 2.2.0 | MIT | build only |
 | @exodus/bytes | 1.16.0 | MIT | build only |
 | @fontsource-variable/inter | 5.3.0 | OFL-1.1 | shipped |
 | @jridgewell/sourcemap-codec | 1.6.0 | MIT | build only |
-| @oxc-project/types | 0.153.0 | MIT | build only |
-| @rolldown/binding-android-arm-eabi | 1.2.13 | MIT | build only |
-| @rolldown/binding-android-arm64 | 1.2.13 | MIT | build only |
-| @rolldown/binding-darwin-arm64 | 1.2.13 | MIT | build only |
-| @rolldown/binding-darwin-x64 | 1.2.13 | MIT | build only |
-| @rolldown/binding-freebsd-x64 | 1.2.13 | MIT | build only |
-| @rolldown/binding-linux-arm-gnueabihf | 1.2.13 | MIT | build only |
-| @rolldown/binding-linux-arm64-gnu | 1.2.13 | MIT | build only |
-| @rolldown/binding-linux-arm64-musl | 1.2.13 | MIT | build only |
-| @rolldown/binding-linux-ppc64-gnu | 1.2.13 | MIT | build only |
-| @rolldown/binding-linux-s390x-gnu | 1.2.13 | MIT | build only |
-| @rolldown/binding-linux-x64-gnu | 1.2.13 | MIT | build only |
-| @rolldown/binding-linux-x64-musl | 1.2.13 | MIT | build only |
-| @rolldown/binding-openharmony-arm64 | 1.2.13 | MIT | build only |
-| @rolldown/binding-win32-arm64-msvc | 1.2.13 | MIT | build only |
-| @rolldown/binding-win32-x64-msvc | 1.2.13 | MIT | build only |
+| @napi-rs/wasm-runtime | 1.2.6 | MIT | build only |
+| @oxc-project/types | 0.156.0 | MIT | build only |
+| @rolldown/binding-android-arm-eabi | 1.2.19 | MIT | build only |
+| @rolldown/binding-android-arm64 | 1.2.19 | MIT | build only |
+| @rolldown/binding-darwin-arm64 | 1.2.19 | MIT | build only |
+| @rolldown/binding-darwin-x64 | 1.2.19 | MIT | build only |
+| @rolldown/binding-freebsd-x64 | 1.2.19 | MIT | build only |
+| @rolldown/binding-linux-arm-gnueabihf | 1.2.19 | MIT | build only |
+| @rolldown/binding-linux-arm64-gnu | 1.2.19 | MIT | build only |
+| @rolldown/binding-linux-arm64-musl | 1.2.19 | MIT | build only |
+| @rolldown/binding-linux-ppc64-gnu | 1.2.19 | MIT | build only |
+| @rolldown/binding-linux-s390x-gnu | 1.2.19 | MIT | build only |
+| @rolldown/binding-linux-x64-gnu | 1.2.19 | MIT | build only |
+| @rolldown/binding-linux-x64-musl | 1.2.19 | MIT | build only |
+| @rolldown/binding-openharmony-arm64 | 1.2.19 | MIT | build only |
+| @rolldown/binding-wasm32-wasi | 1.2.19 | MIT | build only |
+| @rolldown/binding-win32-arm64-msvc | 1.2.19 | MIT | build only |
+| @rolldown/binding-win32-x64-msvc | 1.2.19 | MIT | build only |
 | @rolldown/pluginutils | 1.0.1 | MIT | build only |
 | @standard-schema/spec | 1.1.0 | MIT | build only |
 | @testing-library/dom | 10.4.2 | MIT | build only |
 | @testing-library/react | 16.3.3 | MIT | build only |
+| @tybys/wasm-util | 0.10.5 | MIT | build only |
 | @types/aria-query | 5.0.4 | MIT | build only |
 | @types/chai | 5.2.3 | MIT | build only |
 | @types/d3-force | 3.0.10 | MIT | build only |
 | @types/deep-eql | 4.0.2 | MIT | build only |
-| @types/estree | 1.0.9 | MIT | build only |
+| @types/estree | 1.0.11 | MIT | build only |
 | @types/node | 24.10.1 | MIT | build only |
 | @types/react | 19.2.14 | MIT | build only |
 | @types/react-dom | 19.2.3 | MIT | build only |
 | @vitejs/plugin-react | 6.1.1 | MIT | build only |
-| @vitest/expect | 4.1.11 | MIT | build only |
-| @vitest/mocker | 4.1.11 | MIT | build only |
-| @vitest/pretty-format | 4.1.11 | MIT | build only |
-| @vitest/runner | 4.1.11 | MIT | build only |
-| @vitest/snapshot | 4.1.11 | MIT | build only |
-| @vitest/spy | 4.1.11 | MIT | build only |
-| @vitest/utils | 4.1.11 | MIT | build only |
+| @vitest/expect | 4.1.12 | MIT | build only |
+| @vitest/mocker | 4.1.12 | MIT | build only |
+| @vitest/pretty-format | 4.1.12 | MIT | build only |
+| @vitest/runner | 4.1.12 | MIT | build only |
+| @vitest/snapshot | 4.1.12 | MIT | build only |
+| @vitest/spy | 4.1.12 | MIT | build only |
+| @vitest/utils | 4.1.12 | MIT | build only |
 | ansi-regex | 5.0.1 | MIT | build only |
 | ansi-styles | 5.2.0 | MIT | build only |
 | aria-query | 5.3.0 | Apache-2.0 | build only |
@@ -401,7 +412,7 @@ are not part of the built site or the release package.
 | dequal | 2.0.3 | MIT | build only |
 | detect-libc | 2.1.2 | Apache-2.0 | build only |
 | dom-accessibility-api | 0.5.16 | MIT | build only |
-| entities | 8.1.0 | BSD-2-Clause | build only |
+| entities | 9.0.0 | BSD-2-Clause | build only |
 | es-module-lexer | 2.3.2 | MIT | build only |
 | estree-walker | 3.0.3 | MIT | build only |
 | events | 3.3.0 | MIT | shipped |
@@ -438,7 +449,7 @@ are not part of the built site or the release package.
 | obliterator | 2.0.5 | MIT | shipped |
 | obug | 2.2.1 | MIT | build only |
 | pandemonium | 2.4.1 | MIT | shipped |
-| parse5 | 8.0.1 | MIT | build only |
+| parse5 | 8.1.1 | MIT | build only |
 | pathe | 2.0.3 | MIT | build only |
 | picocolors | 1.1.1 | ISC | build only |
 | picomatch | 4.0.7 | MIT | build only |
@@ -450,7 +461,7 @@ are not part of the built site or the release package.
 | react-dom | 19.2.8 | MIT | shipped |
 | react-is | 17.0.2 | MIT | build only |
 | require-from-string | 2.0.2 | MIT | build only |
-| rolldown | 1.2.13 | MIT | build only |
+| rolldown | 1.2.19 | MIT | build only |
 | saxes | 6.0.0 | ISC | build only |
 | scheduler | 0.27.0 | MIT | shipped |
 | siginfo | 2.0.0 | ISC | build only |
@@ -460,16 +471,17 @@ are not part of the built site or the release package.
 | tinybench | 2.9.0 | MIT | build only |
 | tinyexec | 1.3.1 | MIT | build only |
 | tinyglobby | 0.2.17 | MIT | build only |
-| tinyrainbow | 3.2.0 | MIT | build only |
+| tinyrainbow | 3.2.1 | MIT | build only |
 | tldts | 7.4.18 | MIT | build only |
 | tldts-core | 7.4.18 | MIT | build only |
 | tough-cookie | 6.0.2 | BSD-3-Clause | build only |
 | tr46 | 7.0.0 | MIT | build only |
+| tslib | 2.9.1 | 0BSD | build only |
 | typescript | 6.0.3 | Apache-2.0 | build only |
-| undici | 8.11.2 | MIT | build only |
+| undici | 8.14.1 | MIT | build only |
 | undici-types | 7.16.0 | MIT | build only |
-| vite | 8.2.2 | MIT | build only |
-| vitest | 4.1.11 | MIT | build only |
+| vite | 8.2.6 | MIT | build only |
+| vitest | 4.1.12 | MIT | build only |
 | w3c-xmlserializer | 6.0.0 | MIT | build only |
 | webidl-conversions | 8.0.1 | BSD-2-Clause | build only |
 | whatwg-mimetype | 5.0.0 | MIT | build only |
